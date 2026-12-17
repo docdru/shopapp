@@ -15,7 +15,7 @@ COPY web/ ./
 RUN pnpm build
 
 # ---- 2. PocketBase runtime (also used by compose.dev.yml) ----------------
-FROM alpine:3.24 AS pocketbase
+FROM alpine:3.25 AS pocketbase
 # When bumping PB_VERSION, update both checksums from the release's
 # checksums.txt (and PB_VERSION in .github/workflows/ci.yml).
 ARG PB_VERSION=0.40.6
