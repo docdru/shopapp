@@ -35,6 +35,6 @@ jobs:
       github.event.pull_request.user.type != 'Bot'
     steps:
       # No checkout: the action reads everything through the API.
-      - uses: docdru/ai-review@f50b672703a25b179a49fd1b0656b179352dba25 # v1.2.0
+      - uses: docdru/ai-review@526f9340fcb86535662b925aceaa8a3f5e8e8bba # v1.3.1
         with:
           mistral-api-key: ${{ secrets.MISTRAL_API_KEY }}
