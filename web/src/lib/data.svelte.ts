@@ -251,6 +251,8 @@ class Household {
   #again = false;
   /** Per running load: changes that arrive meanwhile, applied on top of its result. */
   #during = new Set<Array<() => void>>();
+  /** Deleted records: id → last known `updated`. */
+  #deleted = new Map<string, string>();
   /** The server's records are current, so waiting changes can be sent. */
   #fresh = false;
   #flushing: Promise<void> | undefined;
@@ -449,9 +451,24 @@ class Household {
     this.#changed();
   }
 
-  /** Apply a realtime event, or the server's answer to our own write. */
+  /**
+   * Apply a realtime event, or the server's answer to our own write. The two
+   * can arrive in either order, so an older version of a record never replaces
+   * a newer one, or brings back a deleted one. (Collections without `updated`:
+   * the last to arrive.)
+   */
   #put<K extends keyof Records>(key: K, action: string, record: Records[K][number]) {
-    this.#set(key, (list) => apply(list as Rec[], action, record as Rec) as Records[K]);
+    const updated = (r?: Rec) => (r as { updated?: string } | undefined)?.updated ?? '';
+    const version = updated(record as Rec);
+    if (action === 'delete') this.#deleted.set(record.id, version);
+    this.#set(key, (list) => {
+      if (action !== 'delete' && version) {
+        const deleted = this.#deleted.get(record.id);
+        if (deleted !== undefined && version <= deleted) return list;
+        if (version < updated((list as Rec[]).find((x) => x.id === record.id))) return list;
+      }
+      return apply(list as Rec[], action, record as Rec) as Records[K];
+    });
   }
 
   /** The data matches the server as of now: note it and store it (soon). */
@@ -474,6 +491,7 @@ class Household {
     clearTimeout(this.#retryTimer);
     clearTimeout(this.#saveTimer);
     this.#fresh = false;
+    this.#deleted.clear();
     this.pending = [];
     this.stuck = false;
     this.#running = undefined;
