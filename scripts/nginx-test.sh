@@ -15,7 +15,10 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$DOMAIN" \
   -keyout "$LE/live/$DOMAIN/privkey.pem" -out "$LE/live/$DOMAIN/fullchain.pem" 2>/dev/null
 openssl dhparam -dsaparam -out "$LE/ssl-dhparams.pem" 2048 2>/dev/null
 echo "ssl_protocols TLSv1.2 TLSv1.3;" > "$LE/options-ssl-nginx.conf"
-cp deploy/nginx/shopapp.conf.example "$WORK/conf.d/shopapp.conf"
+# Listen on 127.0.0.1 only: some CI machines run a proxy of their own on
+# 127.0.0.2:443, and nginx can't take 0.0.0.0:443 next to it.
+sed 's/^\( *listen \)443 /\1127.0.0.1:443 /' deploy/nginx/shopapp.conf.example > "$WORK/conf.d/shopapp.conf"
+grep -q '^ *listen 127\.0\.0\.1:443 ' "$WORK/conf.d/shopapp.conf" || { echo "FAIL no IPv4 listen line in the template"; exit 1; }
 
 docker run -d --name nginx-test --network host \
   -v "$LE:/etc/letsencrypt:ro" -v "$WORK/conf.d:/etc/nginx/conf.d:ro" nginx:stable >/dev/null
