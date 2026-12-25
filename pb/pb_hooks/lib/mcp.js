@@ -190,7 +190,12 @@ function message(e, app, user, msg, inBatch) {
   if (!isObject(msg) || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return fail(400, undefined, -32600, "Not a JSON-RPC request");
   }
-  if (msg.id === undefined) return { status: 202 }; // a notification: nothing to do
+  if (msg.id === undefined) {
+    // A notification: accepted, nothing to do. But a request without an id
+    // (tools/call) gets no answer, so say that it wasn't carried out.
+    if (msg.method.startsWith("notifications/")) return { status: 202 };
+    return fail(400, undefined, -32600, `${msg.method} needs an id`);
+  }
   if (typeof msg.id !== "string" && typeof msg.id !== "number") return fail(400, undefined, -32600, "Invalid id");
   if (msg.params !== undefined && !isObject(msg.params)) return fail(400, msg.id, -32602, "params must be an object");
 

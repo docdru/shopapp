@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext } from '@playwright/test';
-import { ANNA, entry, login } from './helpers';
+import { ANNA, addViaEnter, entry, login, notNeeded } from './helpers';
 
 // The home AI's way in (spec "Home AI"): the MCP server at /api/mcp, in
 // pb/pb_hooks. scripts/e2e-setup.sh switches it on with this token, for the
@@ -85,6 +85,10 @@ test.describe('home AI', () => {
     const note = await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
     expect(note.status()).toBe(202);
     expect(await note.text()).toBe('');
+    // A tool call without an id isn't carried out, and says so.
+    const noId = { jsonrpc: '2.0', method: 'tools/call', params: { name: 'add_to_list', arguments: { items: [{ name: 'AI no id' }] } } };
+    expect((await post(noId)).status()).toBe(400);
+    expect(JSON.stringify(await call(request, 'get_shopping_list'))).not.toContain('AI no id');
     expect((await (await post(rpc('ping'))).json()).result).toEqual({});
     const { tools } = (await (await post(rpc('tools/list'))).json()).result;
     expect(tools.map((t: Json) => t.name)).toEqual([
@@ -232,6 +236,76 @@ test.describe('home AI', () => {
     await expect(page.getByText('Home AI').first()).toBeVisible();
 
     await db.remove('item_types', oats.id);
+    await page.context().close();
+  });
+
+  // The list and stock rules exist twice: in the app (data.svelte.ts, queue.ts)
+  // and in mcp-tools.js. The same steps, tapped by Anna and done by the AI on a
+  // twin item, must leave the same records and the same log after every step.
+  test('the AI follows the same rules as the app', async ({ browser, request }) => {
+    const db = await anna(request);
+    const pack = (await db.list('units', 'name = "pack"'))[0].id;
+    const twin = (name: string) =>
+      db.create('item_types', {
+        household: db.household, name, default_qty: 2, default_unit: pack, track_stock: true, stock_state: 'ok', restock_at: 'low'
+      });
+    const tapped = await twin('Twin tapped');
+    const asked = await twin('Twin asked');
+    const once = { tapped: 'Once tapped', asked: 'Once asked' };
+
+    const pick = (r: Json, fields: string[]) => Object.fromEntries(fields.map((f) => [f, r[f]]));
+    const inOrder = (rows: Json[]) => rows.map((r) => JSON.stringify(r)).sort();
+    const state = async (item: Json, label: string) => {
+      const mine = `item = "${item.id}" || label = "${label}"`;
+      return {
+        stock: (await db.list('item_types', `id = "${item.id}"`))[0].stock_state,
+        entries: inOrder(
+          (await db.list('list_entries', mine)).map((e) => ({
+            ...pick(e, ['qty', 'unit', 'note', 'store', 'product', 'in_cart', 'from_stock']),
+            one_off: !e.item
+          }))
+        ),
+        log: inOrder(
+          (await db.list('events', mine)).map((e) => ({
+            ...pick(e, ['type', 'qty', 'unit', 'store', 'product', 'price', 'detail']),
+            named: e.label === (e.item ? item.name : label)
+          }))
+        )
+      };
+    };
+
+    const page = await login(browser, ANNA);
+    const tab = (name: string) => page.getByRole('link', { name, exact: true }).click();
+    const stock = async (to: string) => {
+      await tab('Stock');
+      await page.getByTestId(`stock-${tapped.name}`).getByRole('button', { name: to, exact: true }).click();
+      await tab('List');
+    };
+    const row = (name: string) => entry(page, name);
+    const cart = page.getByTestId('cart-entry').filter({ hasText: tapped.name });
+    const steps: [string, () => Promise<unknown>, string, Json][] = [
+      ['low adds it, from stock', () => stock('Low'), 'set_stock', { item: asked.name, state: 'low' }],
+      ['adding again adds up', () => addViaEnter(page, tapped.name), 'add_to_list', { items: [{ name: asked.name }] }],
+      ['bought: cart, stock ok', () => row(tapped.name).getByRole('button', { name: 'Bought' }).click(), 'mark_bought', { entries: [asked.name] }],
+      ['added after buying', () => addViaEnter(page, tapped.name), 'add_to_list', { items: [{ name: asked.name }] }],
+      ['undo joins the new entry', () => cart.getByRole('button', { name: 'Undo' }).click(), 'undo_bought', { entries: [asked.name] }],
+      ['out, already on the list', () => stock('Out'), 'set_stock', { item: asked.name, state: 'out' }],
+      ['not needed', () => notNeeded(page, tapped.name), 'remove_from_list', { entries: [asked.name] }],
+      ['stock ok again', () => stock('OK'), 'set_stock', { item: asked.name, state: 'ok' }],
+      ['a one-off', () => addViaEnter(page, once.tapped), 'add_to_list', { items: [{ name: once.asked }] }],
+      ['one-off bought', () => row(once.tapped).getByRole('button', { name: 'Bought' }).click(), 'mark_bought', { entries: [once.asked] }]
+    ];
+    for (const [what, tap, tool, args] of steps) {
+      await tap();
+      expect((await call(request, tool, args)).error, what).toBeUndefined();
+      const expected = await state(asked, once.asked);
+      await expect.poll(() => state(tapped, once.tapped), what).toEqual(expected);
+    }
+
+    await page.getByRole('button', { name: 'Clear cart' }).click();
+    await expect.poll(async () => (await db.list('list_entries', 'in_cart = true')).length).toBe(0);
+    await db.remove('item_types', tapped.id);
+    await db.remove('item_types', asked.id);
     await page.context().close();
   });
 
