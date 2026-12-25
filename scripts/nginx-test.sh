@@ -80,6 +80,13 @@ expect_status /api/collections/users/auth-methods GET 200
 # Single sign-on code exchange: 403 = reached PocketBase, which has no provider in this test.
 expect_status /api/collections/users/auth-with-oauth2 POST 403
 expect_status /api/files/token POST 401
+# Home AI: only this exact path, and only with the token (scripts/e2e-setup.sh).
+expect_status /api/mcp POST 401
+expect_status /api/mcp/ POST 404
+expect_status /api/MCP POST 404
+got=$(curl -ks -o /dev/null -w '%{http_code}' "$URL/api/mcp" -H 'content-type: application/json' \
+  -H 'Authorization: Bearer mcp-test-mcp-test-mcp-test-mcp-test' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}')
+if [ "$got" = 200 ]; then echo "ok   MCP with token"; else echo "FAIL MCP with token -> $got (want 200)"; fail=1; fi
 
 headers=$(curl -ks -D - -o /dev/null "$URL/login" | tr -d '\r')
 for h in "strict-transport-security: max-age=31536000" \

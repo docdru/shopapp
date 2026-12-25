@@ -1,6 +1,6 @@
 <!--
 Snapshot of the living spec. Source of truth: https://claude.ai/artifact/DPjmRyRE4V32geGviEx4hQ
-Exported 2026-12-25 (v0.15; plus the rename in v0.12.2, which this file had already; the author mention is left out). Refresh this file whenever the spec changes; see docs/README.md.
+Exported 2026-12-25 (v0.16; plus the rename in v0.12.2, which this file had already; the author mention is left out). Refresh this file whenever the spec changes; see docs/README.md.
 -->
 
 # ShopApp – Spec
@@ -113,6 +113,15 @@ Four tabs on a phone-first layout: **List**, **Stock**, **Items**, **Log**. The 
 - When family members changed the same thing: added by both → one entry, quantities added up. Bought and Not needed → Bought wins, and the purchase is logged even if the entry is gone. Different fields of an entry → both are kept; the same field, or the stock state → the last one to arrive wins. An undone Bought joins an entry that was added again meanwhile.
 - The Log shows when something happened on the phone, not when it was sent, and suggestions use that time too.
 
+**Home AI** (since v0.16)
+
+- An AI at home can read and change the list through a standard interface, MCP (Model Context Protocol), so any assistant that speaks it works. It is off until the admin sets a token and the account the AI acts as, both in the server's configuration.
+- The AI has an account of its own, created by the admin like any other. The Log shows its name for everything it does, and changes appear live on the phones.
+- It can read the list (with stores, stores to avoid and reasons), search known items with their stock, products and prices, add one or more things, change quantity, unit, note and a one-off's Buy at store, mark as bought and undo that, remove (Not needed), and set the stock to ok / low / out.
+- It can't clear the cart or edit items, products, prices, stores, categories or accounts. The token opens nothing but this interface.
+- The rules are those of the app: a known name or alias adds the item, adding again adds up the quantity, unknown names become one-offs, only Bought counts as a purchase, Out (or Low, if the item opts in) adds to the list. A product's exact name adds that product. A quantity in another unit than the one on the list is refused with an explanation, not guessed.
+- One request works completely or changes nothing. If a name is unclear, the AI is told what to choose from.
+
 **Account**
 
 - Tapping your name at the top opens the account sheet: change your password while password sign-in is on (current password, new one twice, at least 10 characters, which the server checks too), open Stores & categories, and log out. Changing it signs you out on your other devices; they show the login page the next time they're opened or used.
@@ -155,6 +164,7 @@ Decided on 2026-10-30. The code lives in [docdru/shopapp](https://github.com/doc
 | Barcode (phase 3) | Browser BarcodeDetector API, ZXing fallback | No native app needed |
 | Product photos | PocketBase file field on products, protected (served only with a short-lived file token of a household member); the phone shrinks photos to 1024 px JPEG (drops location metadata); thumbnails 96 px and 480 px; JPEG / PNG / WebP only, no SVG | Fast on mobile data; a leaked link shows nothing; backups stay small |
 | Sign-in & 2FA | PocketBase's built-in generic OIDC provider (authorization code flow with PKCE) next to password sign-in; provider and password on/off set by environment variables in deploy/.env (OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_NAME, PASSWORD_LOGIN) and applied at every start by a server hook; nothing set = password only. Redirect address to register at the provider: https://<app>/login/callback | 2FA without building it into the app; any standard provider works; forks without a provider keep working unchanged |
+| Home AI | MCP server inside PocketBase (JS hook, `/api/mcp`, Streamable HTTP without sessions; protocol 2026-07-28 and the earlier versions with a handshake); on with MCP_TOKEN and MCP_USER in deploy/.env, access by Bearer token over HTTPS | No extra container or port; works with any MCP client, also from another server; revoked by changing the token |
 
 ## Open questions
 
@@ -174,6 +184,7 @@ Spec and [clickable prototype](https://claude.ai/artifact/9QkWqMkrRvH2H3bqnyfAUK
 
 | Date | Version | Change |
 | --- | --- | --- |
+| 2026-12-25 | v0.16 | App: a home AI can read and change the list and the stock through MCP, with a token and an account of its own. Off by default. New Home AI section under Screens & flows, new Tech stack row. No change to screens or the data model. Prototype unchanged. |
 | 2026-12-25 | v0.15 | App: change the list and the stock without a connection. Changes show at once, wait on the phone and are sent later; rules for changes made by several people; waiting changes are counted in the line above the page; logging out with waiting changes asks first. Data model: Event has the time it happened, ListEntry remembers its last change ids (so nothing is counted twice). Prototype unchanged. |
 | 2026-12-25 | v0.14 | App: offline viewing. The list opens from a copy on the phone, with a line saying how old it is; time limits on requests; catches up after a dropout; a session that ran out keeps the stored list and asks to sign in again. New Offline section under Screens & flows. Prototype unchanged (it has no server). |
 | 2026-11-22 | v0.13 | App: single sign-on through any OIDC provider (Authelia first) so the provider can require 2FA. Password sign-in stays as a configurable fallback and for moving users over, and can be switched off afterwards; default is password only. New Sign-in section under Screens & flows, new Tech stack row. Account sheet hides Change password while password sign-in is off. Prototype unchanged (it has no login page). |

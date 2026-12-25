@@ -33,10 +33,11 @@ run_mode() {
   stop_pb
   env "$@" sh scripts/e2e-setup.sh "$PB"
   grep '\[sign-in\]' /tmp/pb_e2e.log || true
-  (cd web && E2E_AUTH="$mode" pnpm exec playwright test ${E2E_PW_ARGS:-} tests/oidc.spec.ts)
+  (cd web && E2E_AUTH="$mode" pnpm exec playwright test ${E2E_PW_ARGS:-} tests/oidc.spec.ts tests/mcp.spec.ts)
 }
 
 run_mode both "${OIDC[@]}"
 run_mode off "${OIDC[@]}" PASSWORD_LOGIN=off
-run_mode guard PASSWORD_LOGIN=off
+# This run also has a home AI token that is too short, so that access stays off.
+run_mode guard PASSWORD_LOGIN=off MCP_TOKEN=short
 echo "all sign-in modes OK"

@@ -30,6 +30,9 @@ services:
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
       OIDC_NAME: ${OIDC_NAME:-}
       PASSWORD_LOGIN: ${PASSWORD_LOGIN:-on}
+      # Access for a home AI (README → Home AI). Both empty = off.
+      MCP_TOKEN: ${MCP_TOKEN:-}
+      MCP_USER: ${MCP_USER:-}
     # Only if the container can't reach the provider under its public name
     # (README → Single sign-on → "Can the container reach the provider?"):
     # extra_hosts:
