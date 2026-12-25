@@ -22,7 +22,16 @@ docker run -d --name nginx-test --network host \
 grep -q "$DOMAIN" /etc/hosts || echo "127.0.0.1 $DOMAIN" | sudo tee -a /etc/hosts >/dev/null
 
 URL="https://$DOMAIN"
-for _ in $(seq 1 20); do curl -ks -o /dev/null "$URL/api/health" && break; sleep 0.5; done
+up=
+for _ in $(seq 1 20); do curl -ks -o /dev/null "$URL/api/health" && { up=1; break; }; sleep 0.5; done
+if [ -z "$up" ]; then
+  # Say why, instead of ending on the next curl's exit code.
+  echo "FAIL nginx does not answer on $URL"
+  docker ps -a --filter name=nginx-test
+  docker logs nginx-test 2>&1 | tail -20
+  sudo ss -ltnp '( sport = :443 )' || true
+  exit 1
+fi
 
 fail=0
 expect_status() { # path method expected
