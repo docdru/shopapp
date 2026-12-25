@@ -2,45 +2,65 @@
   import '../app.css';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { auth } from '#lib/auth.svelte.js';
+  import { connection } from '#lib/connection.svelte.js';
   import { data } from '#lib/data.svelte.js';
   import { toast } from '#lib/toast.svelte.js';
   import AccountSheet from '#lib/components/AccountSheet.svelte';
+  import SyncLine from '#lib/components/SyncLine.svelte';
 
   let { children } = $props();
   let accountOpen = $state(false);
 
   onMount(() => {
     auth.refresh();
-    // Re-check the session whenever the app comes back to the foreground,
-    // so a phone signed out elsewhere (password change) notices quickly.
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') auth.refresh();
+    // Back in the foreground or back online: re-check the session, so a phone
+    // signed out elsewhere (password change) notices quickly, and load what
+    // was missed.
+    const wake = () => {
+      if (document.visibilityState !== 'visible') return;
+      auth.refresh();
+      data.sync();
     };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
+    const onOffline = () => (connection.up = false);
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('online', wake);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('online', wake);
+      window.removeEventListener('offline', onOffline);
+    };
   });
 
   // Simple guard: everything except /login (and the single sign-on return
   // address /login/callback) needs a signed-in user. Pages only mount once
   // signed in, so their data loads and realtime subscriptions always run
-  // with the user's credentials.
+  // with the user's credentials. A session that ran out keeps showing the
+  // stored list; /login stays reachable then.
   const onLogin = $derived(page.url.pathname === '/login' || page.url.pathname === '/login/callback');
 
   $effect(() => {
-    if (!auth.user && !onLogin) goto('/login', { replace: true });
-    if (auth.user && onLogin) goto('/', { replace: true });
+    if ((!auth.user || data.needsSignIn) && !onLogin) goto('/login', { replace: true });
+    if (auth.user && !auth.expired && onLogin) goto('/', { replace: true });
   });
 
   $effect(() => {
     if (!auth.user) accountOpen = false;
   });
 
-  // Household data: load after login, drop on logout.
+  // Household data: load after login (also a repeated one after the session
+  // ran out), drop on logout. Not on every refresh of the same session.
+  const userId = $derived(auth.user?.id ?? '');
   $effect(() => {
-    if (auth.user) data.start();
-    else data.stop();
+    void [userId, auth.expired];
+    untrack(() => (userId ? data.start() : data.stop()));
+  });
+
+  // Any request that got no answer starts the attempts to get back online.
+  $effect(() => {
+    if (!connection.up) untrack(() => data.retry());
   });
 
   const tabs = [
@@ -53,11 +73,12 @@
   // Pages outside the tab bar (reached from the Account sheet).
   const extraTitles: Record<string, string> = { '/settings': 'Stores & categories' };
   const current = $derived(tabs.find((t) => t.href === page.url.pathname));
+  const inApp = $derived(!!auth.user && !onLogin);
   const title = $derived(current?.title ?? extraTitles[page.url.pathname] ?? tabs[0].title);
 </script>
 
 <div class="app">
-  {#if auth.user}
+  {#if auth.user && inApp}
     <header>
       <h1>{title}</h1>
       <button class="who" onclick={() => (accountOpen = true)} aria-label="Account">
@@ -70,18 +91,19 @@
     {#if onLogin}
       {@render children()}
     {:else if auth.user}
-      {#if data.error}
-        <p class="error" role="alert">{data.error}</p>
-        <button class="btn" onclick={() => data.start()}>Try again</button>
-      {:else if !data.ready}
-        <p class="empty">Loading…</p>
-      {:else}
+      {#if data.ready}
+        <SyncLine />
         {@render children()}
+      {:else if data.error}
+        <p class="error" role="alert">{data.error}</p>
+        <button class="btn" onclick={() => data.sync()}>Try again</button>
+      {:else}
+        <p class="empty">Loading…</p>
       {/if}
     {/if}
   </main>
 
-  {#if auth.user}
+  {#if inApp}
     <nav aria-label="Sections">
       <div class="in">
         {#each tabs as t (t.href)}

@@ -1,6 +1,6 @@
 <!--
 Snapshot of the living spec. Source of truth: https://claude.ai/artifact/DPjmRyRE4V32geGviEx4hQ
-Exported 2026-11-22 (spec rev 67, v0.13; plus the rename in v0.12.2, which this file had already; the author mention is left out). Refresh this file whenever the spec changes; see docs/README.md.
+Exported 2026-12-25 (v0.14; plus the rename in v0.12.2, which this file had already; the author mention is left out). Refresh this file whenever the spec changes; see docs/README.md.
 -->
 
 # ShopApp – Spec
@@ -101,6 +101,14 @@ Four tabs on a phone-first layout: **List**, **Stock**, **Items**, **Log**. The 
 - Sessions are as today: a device stays signed in until it logs out or its session is revoked, so the second factor is asked at sign-in, not at every use. Logging out of ShopApp doesn't log out of the provider.
 - The admin (PocketBase superuser) is not part of this: still password only, still reachable only through the SSH tunnel.
 
+**Offline** (since v0.14)
+
+- The phone keeps a copy of the list, stock, items, products, prices and stores. The app opens with that copy at once and brings it up to date when the server answers, so it also opens without a connection. The Log and product photos aren't stored and need a connection.
+- While what's shown may be out of date, one line above the page says so: “Offline · last updated 14:05”, “Connecting…” when the server is slow to answer. With everything in sync there is no line.
+- Requests have a time limit, so weak signal can't hang the app. It tries again by itself, and at once when the phone is back online or the app comes to the foreground. After a dropout it loads everything again, so changes made by others meanwhile aren't missed.
+- A session that ran out (no connection for days) keeps showing the stored list with “Signed out · Sign in again”. The sign-in, and so the second factor, is only needed once there is a connection. A session the server refuses (password changed, sign-ins invalidated) goes to the login page as before.
+- Logging out, a refused session or someone else signing in removes the copy from the phone.
+
 **Account**
 
 - Tapping your name at the top opens the account sheet: change your password while password sign-in is on (current password, new one twice, at least 10 characters, which the server checks too), open Stores & categories, and log out. Changing it signs you out on your other devices; they show the login page the next time they're opened or used.
@@ -135,7 +143,7 @@ Decided on 2026-10-30. The code lives in [docdru/shopapp](https://github.com/doc
 | --- | --- | --- |
 | Backend & DB | PocketBase 0.40 (single binary, SQLite); schema as JS migrations in the repo | Auth, REST API and realtime built in; backup = one folder |
 | Frontend | SvelteKit 3 + Svelte 5 + TypeScript, built as a static PWA that PocketBase serves | One process, one port; installs from Chrome on Android |
-| Sync | Realtime subscriptions (Server-Sent Events); service worker caches the app shell | Two people shopping see ticks instantly; offline data sync comes later |
+| Sync | Realtime subscriptions (Server-Sent Events); service worker caches the app shell; the data is stored in IndexedDB for use offline | Two people shopping see ticks instantly; the list opens without signal |
 | Accounts | One login per family member, grouped into a household; no public sign-up | Log shows who did what; admin creates accounts |
 | Hosting | One Docker container on 127.0.0.1:8090 behind the existing nginx (Let's Encrypt, port 443); admin dashboard only via SSH tunnel, nginx lets through only the API paths the app uses; non-root container, strict CSP and security headers | Fits the existing public server |
 | Releases | GitHub Actions builds amd64/arm64 images to ghcr.io; server runs `docker compose pull && up -d` | Migrations run on start |
@@ -162,6 +170,7 @@ Spec and [clickable prototype](https://claude.ai/artifact/9QkWqMkrRvH2H3bqnyfAUK
 
 | Date | Version | Change |
 | --- | --- | --- |
+| 2026-12-25 | v0.14 | App: offline viewing. The list opens from a copy on the phone, with a line saying how old it is; time limits on requests; catches up after a dropout; a session that ran out keeps the stored list and asks to sign in again. New Offline section under Screens & flows. Prototype unchanged (it has no server). |
 | 2026-11-22 | v0.13 | App: single sign-on through any OIDC provider (Authelia first) so the provider can require 2FA. Password sign-in stays as a configurable fallback and for moving users over, and can be switched off afterwards; default is password only. New Sign-in section under Screens & flows, new Tech stack row. Account sheet hides Change password while password sign-in is off. Prototype unchanged (it has no login page). |
 | 2026-11-14 | v0.12.3 | Security review: the server now enforces the 10-character password minimum the account sheet already asked for (admin: 12); nginx lets through only the API paths the app uses, so the admin login is no longer reachable from outside under the collection's id or another letter case. No change to screens. Prototype unchanged. |
 | 2026-11-10 | v0.12.2 | Renamed to ShopApp; the code moves to the public repository docdru/shopapp. No behaviour change. Prototype: title only. |

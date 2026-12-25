@@ -1,7 +1,10 @@
 import { pb } from './pb';
 import { auth } from './auth.svelte';
+import { connection, isOffline } from './connection.svelte';
 import { isDue, purchasesByItem, rhythm, type Purchase, type Rhythm } from './rhythm';
+import { snapshots } from './storage';
 import type {
+  AppEvent,
   Category,
   EventType,
   ItemStore,
@@ -100,9 +103,43 @@ export interface ItemDraft {
   rules: Record<string, RuleDraft>;
 }
 
+/** The server's records as the app holds them, and as they're stored on the phone. */
+interface Records {
+  entries: ListEntry[];
+  items: ItemType[];
+  itemStores: ItemStore[];
+  products: Product[];
+  productStores: ProductStore[];
+  categories: Category[];
+  stores: Store[];
+  units: Unit[];
+  users: User[];
+  purchases: PurchaseEvent[];
+}
+
+const EMPTY: Records = {
+  entries: [],
+  items: [],
+  itemStores: [],
+  products: [],
+  productStores: [],
+  categories: [],
+  stores: [],
+  units: [],
+  users: [],
+  purchases: []
+};
+
+/** Waits between attempts to reach the server again; the last one repeats. */
+const RETRY_MS = [3_000, 5_000, 10_000, 20_000, 30_000];
+/** Loading for longer than this counts as slow: say how old the list is. */
+const SLOW_MS = 2_000;
+
 /**
- * Everything the household's screens show, loaded once after login and kept
- * live with PocketBase realtime subscriptions. Pages read from here and call
+ * Everything the household's screens show: first from the copy stored on the
+ * phone (if any), then loaded from the server and kept live with PocketBase
+ * realtime subscriptions. After a dropout it loads again, because realtime
+ * doesn't deliver what was missed. Pages read from here and call
  * its methods; each method writes to PocketBase, applies the result locally
  * at once, and records an event in the log.
  */
@@ -121,7 +158,9 @@ class Household {
   /** Short-lived token for protected files (product photos). */
   fileToken = $state('');
   #fileTokenAt = 0;
+  /** There is something to show, loaded or stored. */
   ready = $state(false);
+  /** Why the last load failed ('' = it didn't). */
   error = $state('');
 
   itemById = $derived(byId(this.items));
@@ -158,15 +197,110 @@ class Household {
   open = $derived(this.entries.filter((e) => !e.in_cart));
   cart = $derived(this.entries.filter((e) => e.in_cart));
 
-  #unsubscribers: Array<() => Promise<void>> = [];
-  #started = false;
+  /** When the list last matched the server (ms), 0 = never on this device. */
+  syncedAt = $state(0);
+  /** When everything was last loaded in full (ms). */
+  loadedAt = $state(0);
+  /** A load is taking long, so what's on screen may be out of date. */
+  slow = $state(false);
+  /** Signed out by time and nothing stored to show: only signing in helps. */
+  needsSignIn = $state(false);
 
+  /** Whose data this is; '' = stopped. */
+  #uid = '';
+  #subscribed = false;
+  #eventListeners = new Set<(e: AppEvent) => void>();
+  #running: Promise<void> | undefined;
+  #again = false;
+  /** Changes that arrive while a load is running; applied on top of its result. */
+  #during: Array<() => void> | null = null;
+  #retryTimer: ReturnType<typeof setTimeout> | undefined;
+  #retries = 0;
+  #saveTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * Show this person's stored list, then bring it up to date. Called again
+   * when they have signed in after their session ran out.
+   */
   async start() {
-    if (this.#started) return;
-    this.#started = true;
+    const uid = auth.user?.id ?? '';
+    if (!uid) return;
+    if (this.#uid === uid) {
+      if (auth.expired) return;
+      // Realtime still runs without a session: subscribe again with the new one.
+      await this.#unsubscribe();
+      return this.sync();
+    }
+    if (this.#uid) await this.stop();
+    this.#uid = uid;
     this.error = '';
+    const stored = await snapshots.load<Records>(uid);
+    if (this.#uid !== uid) return;
+    if (stored) {
+      Object.assign(this, { ...EMPTY, ...stored.data });
+      this.syncedAt = stored.at;
+      this.ready = true;
+    }
+    else void snapshots.clear(); // nobody else's copy stays on a shared phone
+    this.needsSignIn = !stored && auth.expired;
+    await this.sync();
+  }
+
+  /**
+   * Load everything again and make sure realtime runs. Safe to call any time:
+   * at start, back in the foreground, back online, after a dropout.
+   */
+  sync(): Promise<void> {
+    if (!this.#uid || auth.checkExpiry()) return Promise.resolve();
+    if (this.#running) {
+      this.#again = true; // the running load may have missed what prompted this
+      return this.#running;
+    }
+    clearTimeout(this.#retryTimer);
+    const run = this.#syncAll().finally(() => {
+      if (this.#running === run) this.#running = undefined;
+    });
+    this.#running = run;
+    return run;
+  }
+
+  async #syncAll() {
+    const uid = this.#uid;
+    const slow = setTimeout(() => (this.slow = true), SLOW_MS);
     try {
-      const since = new Date(Date.now() - RHYTHM_DAYS * 86_400_000);
+      do {
+        this.#again = false;
+        await this.#load(uid);
+        if (this.#uid !== uid) return;
+        void this.#subscribe();
+      } while (this.#again);
+      this.#retries = 0;
+      this.error = '';
+    } catch (err) {
+      if (this.#uid !== uid) return;
+      this.error = isOffline(err) ? 'No connection to the server.' : (err as Error).message;
+      this.retry();
+    } finally {
+      clearTimeout(slow);
+      this.slow = false;
+    }
+  }
+
+  /** Try to reach the server again in a while. Only while the app is visible. */
+  retry() {
+    clearTimeout(this.#retryTimer);
+    if (!this.#uid) return;
+    const wait = RETRY_MS[Math.min(this.#retries++, RETRY_MS.length - 1)];
+    this.#retryTimer = setTimeout(() => {
+      if (document.visibilityState === 'visible') void this.sync();
+    }, wait);
+  }
+
+  async #load(uid: string) {
+    const since = new Date(Date.now() - RHYTHM_DAYS * 86_400_000);
+    const during: Array<() => void> = [];
+    this.#during = during;
+    try {
       const [entries, items, itemStores, products, productStores, categories, stores, units, users, events] = await Promise.all([
         pb.collection('list_entries').getFullList(),
         pb.collection('item_types').getFullList(),
@@ -186,62 +320,122 @@ class Household {
           sort: 'created'
         })
       ]);
+      if (this.#uid !== uid) return;
+      // PocketBase answers a revoked session like a guest: with empty lists.
+      // Never take those for the household's data.
+      if (!users.some((u) => u.id === uid)) {
+        await auth.refresh();
+        throw new Error('The server refused this session. Please sign in again.');
+      }
       const purchases = events.map(toPurchase).filter((p) => p !== null);
-      Object.assign(this, { entries, items, itemStores, products, productStores, categories, stores, units, users, purchases });
-      await this.refreshFileToken(true);
-      this.ready = true;
-
-      this.#unsubscribers = await Promise.all([
-        pb.collection('list_entries').subscribe('*', (e) => {
-          this.entries = apply(this.entries, e.action, e.record);
-        }),
-        pb.collection('item_types').subscribe('*', (e) => {
-          this.items = apply(this.items, e.action, e.record);
-        }),
-        pb.collection('item_stores').subscribe('*', (e) => {
-          this.itemStores = apply(this.itemStores, e.action, e.record);
-        }),
-        pb.collection('products').subscribe('*', (e) => {
-          this.products = apply(this.products, e.action, e.record);
-        }),
-        pb.collection('product_stores').subscribe('*', (e) => {
-          this.productStores = apply(this.productStores, e.action, e.record);
-        }),
-        pb.collection('categories').subscribe('*', (e) => {
-          this.categories = apply(this.categories, e.action, e.record);
-        }),
-        pb.collection('stores').subscribe('*', (e) => {
-          this.stores = apply(this.stores, e.action, e.record);
-        }),
-        // Purchases by anyone in the household feed "usually bought now".
-        pb.collection('events').subscribe('*', (e) => {
-          if (e.action === 'create') this.#addPurchase(e.record);
-        })
-      ]);
-    } catch (err) {
-      this.error = (err as Error).message;
-      this.#started = false;
+      const loaded: Records = { entries, items, itemStores, products, productStores, categories, stores, units, users, purchases };
+      Object.assign(this, loaded);
+      this.#during = null;
+      for (const change of during) change();
+      this.loadedAt = Date.now();
+      this.syncedAt = this.loadedAt;
+      this.#store();
+      if (!this.fileToken) await this.refreshFileToken(true);
+      if (this.#uid === uid) this.ready = true;
+    } finally {
+      if (this.#during === during) this.#during = null;
     }
   }
 
+  async #subscribe() {
+    if (this.#subscribed) return;
+    this.#subscribed = true;
+    const live = <K extends keyof Records>(collection: string, key: K) =>
+      pb.collection(collection).subscribe('*', (e) => {
+        this.#put(key, e.action, e.record as unknown as Records[K][number]);
+      });
+    pb.realtime.onDisconnect = () => {
+      // Usually just the server closing an idle connection. Ask, so a real
+      // dropout shows (and starts the retries) before anyone taps.
+      if (this.#uid) pb.health.check().catch(() => {});
+    };
+    try {
+      await Promise.all([
+        // Every (re)connect: load what happened before it.
+        pb.realtime.subscribe('PB_CONNECT', () => void this.sync()),
+        live('list_entries', 'entries'),
+        live('item_types', 'items'),
+        live('item_stores', 'itemStores'),
+        live('products', 'products'),
+        live('product_stores', 'productStores'),
+        live('categories', 'categories'),
+        live('stores', 'stores'),
+        // Purchases by anyone in the household feed "usually bought now".
+        pb.collection('events').subscribe('*', (e) => {
+          if (e.action !== 'create') return;
+          this.#addPurchase(e.record);
+          for (const l of this.#eventListeners) l(e.record);
+        })
+      ]);
+      if (!this.#uid) await this.#unsubscribe(); // signed out meanwhile
+    } catch {
+      await this.#unsubscribe();
+      this.retry(); // the next sync subscribes again
+    }
+  }
+
+  /** Get every new log event while the Log tab is open. Returns the way to stop. */
+  onEvent(listener: (e: AppEvent) => void): () => void {
+    this.#eventListeners.add(listener);
+    return () => this.#eventListeners.delete(listener);
+  }
+
+  async #unsubscribe() {
+    await pb.realtime.unsubscribe().catch(() => {});
+    this.#subscribed = false;
+  }
+
+  /** Change one of the lists, also on top of a load that is still running. */
+  #set<K extends keyof Records>(key: K, change: (list: Records[K]) => Records[K]) {
+    const run = () => {
+      (this as unknown as Records)[key] = change((this as unknown as Records)[key]);
+    };
+    run();
+    this.#during?.push(run);
+    this.#changed();
+  }
+
+  /** Apply a realtime event, or the server's answer to our own write. */
+  #put<K extends keyof Records>(key: K, action: string, record: Records[K][number]) {
+    this.#set(key, (list) => apply(list as Rec[], action, record as Rec) as Records[K]);
+  }
+
+  /** The data matches the server as of now: note it and store it (soon). */
+  #changed() {
+    this.syncedAt = Date.now();
+    clearTimeout(this.#saveTimer);
+    this.#saveTimer = setTimeout(() => this.#store(), 500);
+  }
+
+  /** Write the copy for the next start without a connection. */
+  #store() {
+    clearTimeout(this.#saveTimer);
+    const uid = this.#uid;
+    if (!uid || auth.user?.id !== uid) return;
+    const all = this as unknown as Records;
+    const keys = Object.keys(EMPTY) as (keyof Records)[];
+    const copy = Object.fromEntries(keys.map((k) => [k, $state.snapshot(all[k])]));
+    void snapshots.save(uid, this.syncedAt, copy);
+  }
+
   async stop() {
-    await Promise.all(this.#unsubscribers.map((u) => u().catch(() => {})));
-    this.#unsubscribers = [];
-    this.#started = false;
+    this.#uid = '';
+    clearTimeout(this.#retryTimer);
+    clearTimeout(this.#saveTimer);
+    this.#during = null;
+    this.#running = undefined;
+    this.#retries = 0;
     this.ready = false;
-    Object.assign(this, {
-      entries: [],
-      items: [],
-      itemStores: [],
-      products: [],
-      productStores: [],
-      categories: [],
-      stores: [],
-      units: [],
-      users: [],
-      purchases: [],
-      fileToken: ''
-    });
+    this.needsSignIn = false;
+    this.syncedAt = 0;
+    this.error = '';
+    Object.assign(this, { ...EMPTY, fileToken: '' });
+    await this.#unsubscribe();
   }
 
   /**
@@ -471,7 +665,7 @@ class Household {
     const saved = existing
       ? await pb.collection('products').update(existing.id, fields)
       : await pb.collection('products').create({ household: this.#household, item: itemId, ...fields });
-    this.products = apply(this.products, existing ? 'update' : 'create', saved);
+    this.#put('products', existing ? 'update' : 'create', saved);
 
     const now = new Date().toISOString().replace('T', ' ');
     for (const store of this.stores) {
@@ -480,7 +674,7 @@ class Household {
       if (!want?.state) {
         if (have) {
           await pb.collection('product_stores').delete(have.id);
-          this.productStores = apply(this.productStores, 'delete', have);
+          this.#put('productStores', 'delete', have);
         }
         continue;
       }
@@ -501,7 +695,7 @@ class Household {
             store: store.id,
             ...body
           });
-      this.productStores = apply(this.productStores, have ? 'update' : 'create', rec);
+      this.#put('productStores', have ? 'update' : 'create', rec);
     }
 
     await this.#log(existing ? 'edited' : 'created', {
@@ -513,8 +707,8 @@ class Household {
 
   async deleteProduct(product: Product) {
     await pb.collection('products').delete(product.id);
-    this.products = apply(this.products, 'delete', product);
-    this.productStores = this.productStores.filter((o) => o.product !== product.id);
+    this.#put('products', 'delete', product);
+    this.#set('productStores', (list) => list.filter((o) => o.product !== product.id));
     await this.#log('edited', { item: this.itemById.get(product.item), detail: `product deleted: ${product.name}` });
   }
 
@@ -744,7 +938,7 @@ class Household {
 
   #addPurchase(e: EventLike) {
     const p = toPurchase(e);
-    if (p && !this.purchases.some((x) => x.id === p.id)) this.purchases = [...this.purchases, p];
+    if (p) this.#set('purchases', (list) => (list.some((x) => x.id === p.id) ? list : [...list, p]));
   }
 
   // ---- the list ------------------------------------------------------------
@@ -769,7 +963,7 @@ class Household {
     const existing = this.openEntryFor(item.id, product?.id ?? '');
     if (existing) {
       const updated = await pb.collection('list_entries').update(existing.id, { 'qty+': step });
-      this.entries = apply(this.entries, 'update', updated);
+      this.#put('entries', 'update', updated);
       await this.#log('added', { item, product, qty: step, unit: existing.unit });
       return updated;
     }
@@ -782,7 +976,7 @@ class Household {
       from_stock: !!opts.fromStock,
       added_by: this.#user
     });
-    this.entries = apply(this.entries, 'create', created);
+    this.#put('entries', 'create', created);
     await this.#log('added', {
       item,
       product,
@@ -810,12 +1004,12 @@ class Household {
     const target = this.openEntryFor(entry.item, productId);
     if (target && target.id !== entry.id) {
       const merged = await pb.collection('list_entries').update(target.id, { 'qty+': entry.qty });
-      this.entries = apply(this.entries, 'update', merged);
+      this.#put('entries', 'update', merged);
       await pb.collection('list_entries').delete(entry.id);
-      this.entries = apply(this.entries, 'delete', entry);
+      this.#put('entries', 'delete', entry);
     } else {
       const updated = await pb.collection('list_entries').update(entry.id, { product: productId });
-      this.entries = apply(this.entries, 'update', updated);
+      this.#put('entries', 'update', updated);
     }
     const product = productId ? this.productById.get(productId) : undefined;
     await this.#log('edited', { item, product, detail: product ? 'specific product' : 'any product' });
@@ -831,7 +1025,7 @@ class Household {
       qty: 1,
       added_by: this.#user
     });
-    this.entries = apply(this.entries, 'create', created);
+    this.#put('entries', 'create', created);
     await this.#log('added', { label: text, qty: 1 });
   }
 
@@ -839,7 +1033,7 @@ class Household {
   async setEntryStore(entry: ListEntry, storeId: string) {
     if (entry.item || (entry.store || '') === storeId) return;
     const updated = await pb.collection('list_entries').update(entry.id, { store: storeId });
-    this.entries = apply(this.entries, 'update', updated);
+    this.#put('entries', 'update', updated);
     await this.#log('edited', {
       label: entry.label,
       detail: storeId ? `buy at ${this.storeById.get(storeId)?.name ?? ''}` : 'any store'
@@ -848,7 +1042,7 @@ class Household {
 
   async updateEntry(entry: ListEntry, changes: { qty: number; unit: string; note: string }) {
     const updated = await pb.collection('list_entries').update(entry.id, changes);
-    this.entries = apply(this.entries, 'update', updated);
+    this.#put('entries', 'update', updated);
     await this.#log('edited', {
       item: this.itemById.get(entry.item),
       label: entry.label,
@@ -863,11 +1057,11 @@ class Household {
    */
   async bought(entry: ListEntry, storeId = '') {
     const updated = await pb.collection('list_entries').update(entry.id, { in_cart: true });
-    this.entries = apply(this.entries, 'update', updated);
+    this.#put('entries', 'update', updated);
     const item = this.itemById.get(entry.item);
     if (item?.track_stock && item.stock_state !== 'ok') {
       const i = await pb.collection('item_types').update(item.id, { stock_state: 'ok' });
-      this.items = apply(this.items, 'update', i);
+      this.#put('items', 'update', i);
     }
     await this.#log('bought', {
       item,
@@ -881,7 +1075,7 @@ class Household {
 
   async undoBought(entry: ListEntry) {
     const updated = await pb.collection('list_entries').update(entry.id, { in_cart: false });
-    this.entries = apply(this.entries, 'update', updated);
+    this.#put('entries', 'update', updated);
     await this.#log('edited', {
       item: this.itemById.get(entry.item),
       label: entry.label,
@@ -892,7 +1086,7 @@ class Household {
   /** Not needed after all: removed, not counted as a purchase. */
   async notNeeded(entry: ListEntry) {
     await pb.collection('list_entries').delete(entry.id);
-    this.entries = apply(this.entries, 'delete', entry);
+    this.#put('entries', 'delete', entry);
     await this.#log('not_needed', {
       item: this.itemById.get(entry.item),
       product: this.entryProduct(entry),
@@ -905,7 +1099,7 @@ class Household {
   async clearCart() {
     const done = [...this.cart];
     await Promise.all(done.map((e) => pb.collection('list_entries').delete(e.id)));
-    for (const e of done) this.entries = apply(this.entries, 'delete', e);
+    for (const e of done) this.#put('entries', 'delete', e);
   }
 
   // ---- stock ---------------------------------------------------------------
@@ -917,7 +1111,7 @@ class Household {
   async setStock(item: ItemType, state: StockState): Promise<boolean> {
     if (item.stock_state === state) return false;
     const updated = await pb.collection('item_types').update(item.id, { stock_state: state });
-    this.items = apply(this.items, 'update', updated);
+    this.#put('items', 'update', updated);
     await this.#log(state === 'out' ? 'used_up' : 'stock_changed', { item: updated, detail: state });
 
     const restock = state === 'out' || (state === 'low' && item.restock_at === 'low');
@@ -977,7 +1171,7 @@ class Household {
     const saved = existing
       ? await pb.collection('item_types').update(existing.id, fields)
       : await pb.collection('item_types').create({ household: this.#household, ...fields });
-    this.items = apply(this.items, existing ? 'update' : 'create', saved);
+    this.#put('items', existing ? 'update' : 'create', saved);
 
     // Store rules: create, change or remove one record per store.
     for (const store of this.stores) {
@@ -986,7 +1180,7 @@ class Household {
       if (!want?.verdict) {
         if (have) {
           await pb.collection('item_stores').delete(have.id);
-          this.itemStores = apply(this.itemStores, 'delete', have);
+          this.#put('itemStores', 'delete', have);
         }
         continue;
       }
@@ -1001,7 +1195,7 @@ class Household {
             verdict: want.verdict,
             reason
           });
-      this.itemStores = apply(this.itemStores, have ? 'update' : 'create', rec);
+      this.#put('itemStores', have ? 'update' : 'create', rec);
     }
 
     await this.#log(existing ? 'edited' : 'created', { item: saved });
@@ -1011,18 +1205,18 @@ class Household {
   /** Turn a one-off entry into a saved item type. */
   async convertEntry(entry: ListEntry, item: ItemType) {
     const updated = await pb.collection('list_entries').update(entry.id, { item: item.id, label: '', store: '' });
-    this.entries = apply(this.entries, 'update', updated);
+    this.#put('entries', 'update', updated);
   }
 
   async deleteItem(item: ItemType) {
     await pb.collection('item_types').delete(item.id);
-    this.items = apply(this.items, 'delete', item);
+    this.#put('items', 'delete', item);
     // The server removes its list entries and store rules (cascade).
-    this.entries = this.entries.filter((e) => e.item !== item.id);
-    this.itemStores = this.itemStores.filter((r) => r.item !== item.id);
+    this.#set('entries', (list) => list.filter((e) => e.item !== item.id));
+    this.#set('itemStores', (list) => list.filter((r) => r.item !== item.id));
     const gone = new Set(this.products.filter((p) => p.item === item.id).map((p) => p.id));
-    this.products = this.products.filter((p) => !gone.has(p.id));
-    this.productStores = this.productStores.filter((o) => !gone.has(o.product));
+    this.#set('products', (list) => list.filter((p) => !gone.has(p.id)));
+    this.#set('productStores', (list) => list.filter((o) => !gone.has(o.product)));
     await this.#log('edited', { label: item.name, detail: 'deleted' });
   }
 
@@ -1061,7 +1255,7 @@ class Household {
       type: type.trim(),
       sort
     });
-    this.stores = apply(this.stores, 'create', rec);
+    this.#put('stores', 'create', rec);
     await this.#log('created', { label: rec.name, detail: 'store' });
     return rec;
   }
@@ -1071,16 +1265,16 @@ class Household {
       name: changes.name.trim(),
       type: changes.type.trim()
     });
-    this.stores = apply(this.stores, 'update', rec);
+    this.#put('stores', 'update', rec);
     await this.#log('edited', { label: rec.name, detail: 'store' });
   }
 
   /** Deletes the store; the server removes its item rules and prices too. */
   async deleteStore(store: Store) {
     await pb.collection('stores').delete(store.id);
-    this.stores = apply(this.stores, 'delete', store);
-    this.itemStores = this.itemStores.filter((r) => r.store !== store.id);
-    this.productStores = this.productStores.filter((o) => o.store !== store.id);
+    this.#put('stores', 'delete', store);
+    this.#set('itemStores', (list) => list.filter((r) => r.store !== store.id));
+    this.#set('productStores', (list) => list.filter((o) => o.store !== store.id));
     await this.#log('edited', { label: store.name, detail: 'store deleted' });
   }
 
@@ -1091,36 +1285,36 @@ class Household {
       name: name.trim(),
       sort
     });
-    this.categories = apply(this.categories, 'create', rec);
+    this.#put('categories', 'create', rec);
     await this.#log('created', { label: rec.name, detail: 'category' });
     return rec;
   }
 
   async renameCategory(category: Category, name: string) {
     const rec = await pb.collection('categories').update(category.id, { name: name.trim() });
-    this.categories = apply(this.categories, 'update', rec);
+    this.#put('categories', 'update', rec);
     await this.#log('edited', { label: rec.name, detail: 'category' });
   }
 
   /** Deletes the category; its items stay and show under "Other". */
   async deleteCategory(category: Category) {
     await pb.collection('categories').delete(category.id);
-    this.categories = apply(this.categories, 'delete', category);
+    this.#put('categories', 'delete', category);
     // The server clears the items' category reference; mirror it locally.
-    this.items = this.items.map((i) => (i.category === category.id ? { ...i, category: '' } : i));
+    this.#set('items', (list) => list.map((i) => (i.category === category.id ? { ...i, category: '' } : i)));
     await this.#log('edited', { label: category.name, detail: 'category deleted' });
   }
 
   /** Move a store one place up (-1) or down (+1). */
   async moveStore(store: Store, delta: -1 | 1) {
     const order = await this.#reorder('stores', this.sortedStores, store.id, delta);
-    if (order) this.stores = order;
+    if (order) this.#set('stores', () => order);
   }
 
   /** Move a category one place up (-1) or down (+1): the list's group order. */
   async moveCategory(category: Category, delta: -1 | 1) {
     const order = await this.#reorder('categories', this.sortedCategories, category.id, delta);
-    if (order) this.categories = order;
+    if (order) this.#set('categories', () => order);
   }
 
   /**

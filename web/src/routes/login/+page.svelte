@@ -2,6 +2,8 @@
   import { onMount } from 'svelte';
   import { page } from '$app/state';
   import { auth, type SignOnError } from '#lib/auth.svelte.js';
+  import { isOffline } from '#lib/connection.svelte.js';
+  import { data } from '#lib/data.svelte.js';
 
   // Shows what the server has switched on (spec "Sign-in"): a "Sign in with
   // <provider>" button, the email + password form, or both.
@@ -61,7 +63,7 @@
       error =
         status === 429
           ? 'Too many attempts. Wait a few seconds and try again.'
-          : status === 0
+          : isOffline(err)
             ? 'No connection to the server.'
             : status === 403
               ? 'Password sign-in is switched off. Use the button above.'
@@ -77,8 +79,7 @@
     try {
       await auth.startSignOn(); // leaves the page
     } catch (err) {
-      const status = (err as { status?: number }).status;
-      error = status === 0 ? 'No connection to the server.' : signOnMessage('provider');
+      error = isOffline(err) ? 'No connection to the server.' : signOnMessage('provider');
       busy = false;
     }
   }
@@ -119,6 +120,9 @@
       <p class="error" role="alert">No way of signing in is switched on. Check the server configuration.</p>
     {/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {/if}
+  {#if auth.expired && data.ready}
+    <a href="/">Back to the stored list</a>
   {/if}
 </section>
 
