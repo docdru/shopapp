@@ -56,6 +56,8 @@ async function fillProduct(
     }
   }
   await sheet.getByRole('button', { name: 'Add product' }).click();
+  // Saving takes a moment; until then a Cancel would hit this sheet, not the one below it.
+  await expect(sheet.getByRole('heading', { name: 'New product' })).toHaveCount(0);
 }
 
 test('add products to an item and get the recommendation on the list', async ({ browser }) => {
