@@ -310,8 +310,12 @@ over HTTPS. What it can and can't do is in [the spec](../docs/spec.md)
    ```nginx
    location = /api/mcp { proxy_pass http://127.0.0.1:8090; }
    ```
-   If your home has a fixed IP address, let only that one in:
-   `location = /api/mcp { allow 192.0.2.10; deny all; proxy_pass http://127.0.0.1:8090; }`
+   **Recommended if your home has a fixed IP address:** let only that one in,
+   so that a leaked token is useless anywhere else. Use this instead of the
+   line above:
+   ```nginx
+   location = /api/mcp { allow 192.0.2.10; deny all; proxy_pass http://127.0.0.1:8090; }
+   ```
 4. **Start:** `docker compose up -d`, then `docker compose logs app | grep mcp`
    must say `[mcp] home AI access on`. A `WARNING` line says what is missing.
 5. **Connect the AI:** add an MCP server of the type "Streamable HTTP" (often
