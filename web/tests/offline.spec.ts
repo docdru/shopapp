@@ -274,3 +274,40 @@ test('changes made after the session ran out are sent after signing in again', a
   await visible(entry(ben, 'Added while signed out'));
   await notNeeded(ben, 'Added while signed out');
 });
+
+test('a late answer does not hide a newer change from another phone', async ({ browser }) => {
+  const anna = await login(browser, ANNA);
+  const ben = await login(browser, BEN);
+  await addViaEnter(anna, 'Late answer figs');
+  await visible(entry(ben, 'Late answer figs'));
+
+  // The server handles Anna's note at once, but its answer is held back.
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let answered = () => {};
+  const done = new Promise<void>((resolve) => (answered = resolve));
+  await anna.context().route('**/api/collections/list_entries/records/*', async (route) => {
+    if (route.request().method() !== 'PATCH') return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+    answered();
+  });
+  await entry(anna, 'Late answer figs').locator('.rowmain').click();
+  await anna.getByLabel('Note').fill('dried');
+  await anna.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(entry(ben, 'Late answer figs')).toContainText('dried');
+
+  // Ben's newer change reaches Anna first, then the old answer arrives.
+  await entry(ben, 'Late answer figs').locator('.rowmain').click();
+  await ben.getByRole('button', { name: 'More', exact: true }).click();
+  await ben.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(entry(anna, 'Late answer figs')).toContainText('2×');
+  const logged = anna.waitForResponse((r) => r.url().includes('/events/records') && r.request().method() === 'POST');
+  release();
+  await done;
+  await logged; // the answer has been applied by now
+  await expect(entry(anna, 'Late answer figs')).toContainText('2×');
+  await expect(entry(anna, 'Late answer figs')).toContainText('dried');
+  await notNeeded(ben, 'Late answer figs');
+});
