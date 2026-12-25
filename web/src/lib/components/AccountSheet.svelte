@@ -24,6 +24,20 @@
   let error = $state('');
   let busy = $state(false);
 
+  // Changes that couldn't be sent are lost when logging out: ask first.
+  let unsent = $state(0);
+  let leaving = $state(false);
+  async function logout() {
+    if (!unsent) {
+      leaving = true;
+      unsent = await data.sendWaiting();
+      leaving = false;
+      if (unsent) return;
+    }
+    await data.discardWaiting();
+    auth.logout();
+  }
+
   async function change(event: SubmitEvent) {
     event.preventDefault();
     error = '';
@@ -96,7 +110,16 @@
   {/if}
 
   <div class="logout">
-    <button type="button" class="btn danger" onclick={() => auth.logout()}>Log out</button>
+    {#if unsent}
+      <p class="error" role="alert">
+        {unsent === 1 ? '1 change hasn’t' : `${unsent} changes haven’t`} been sent yet. Log out now and {unsent === 1
+          ? 'it is'
+          : 'they are'} lost.
+      </p>
+    {/if}
+    <button type="button" class="btn danger" onclick={logout} disabled={leaving}>
+      {unsent ? 'Log out anyway' : 'Log out'}
+    </button>
   </div>
 </Sheet>
 

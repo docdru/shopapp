@@ -92,6 +92,8 @@ export interface ListEntry extends RecordModel {
   added_by: string;
   in_cart: boolean;
   from_stock: boolean;
+  /** Last changes that added to the quantity (see queue.ts). */
+  ops?: string[] | null;
 }
 
 export type EventType =
@@ -115,6 +117,8 @@ export interface AppEvent extends RecordModel {
   price: number;
   detail: string;
   user: string;
+  /** When it happened on the phone; '' in older records (then `created`). */
+  at: string;
   expand?: { user?: User };
 }
 

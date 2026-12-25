@@ -2,7 +2,9 @@ import { pb } from './pb';
 import { auth } from './auth.svelte';
 import { connection, isOffline } from './connection.svelte';
 import { isDue, purchasesByItem, rhythm, type Purchase, type Rhythm } from './rhythm';
-import { snapshots } from './storage';
+import { addedTo, has, mark, newId, openTwin, project, redirect, type Change, type LogBody, type Op, type View } from './queue';
+import { snapshots, waiting } from './storage';
+import { toast } from './toast.svelte';
 import type {
   AppEvent,
   Category,
@@ -67,10 +69,16 @@ type EventLike = { id: string; [field: string]: any };
 
 const parseTime = (s: string) => Date.parse(s.replace(' ', 'T'));
 
+/** When an event happened: on the phone, but never after it arrived (wrong clock). */
+export function eventTime(e: EventLike): number {
+  const arrived = parseTime(e.created);
+  return e.at ? Math.min(parseTime(e.at), arrived) : arrived;
+}
+
 function toPurchase(e: EventLike): PurchaseEvent | null {
   if (!e.item) return null;
-  if (e.type === 'bought') return { id: e.id, item: e.item, at: parseTime(e.created) };
-  if (e.type === 'edited' && e.detail === 'undo bought') return { id: e.id, item: e.item, at: parseTime(e.created), undo: true };
+  if (e.type === 'bought') return { id: e.id, item: e.item, at: eventTime(e) };
+  if (e.type === 'edited' && e.detail === 'undo bought') return { id: e.id, item: e.item, at: eventTime(e), undo: true };
   return null;
 }
 
@@ -130,6 +138,22 @@ const EMPTY: Records = {
   purchases: []
 };
 
+/** What a log record is made from. */
+interface LogInput {
+  item?: ItemType;
+  product?: Product;
+  label?: string;
+  qty?: number;
+  unit?: string;
+  detail?: string;
+  store?: string;
+}
+
+/** Did PocketBase refuse a record because its id exists, so it arrived before? */
+function idTaken(err: unknown): boolean {
+  return !!(err as { response?: { data?: Record<string, unknown> } })?.response?.data?.id;
+}
+
 /** Waits between attempts to reach the server again; the last one repeats. */
 const RETRY_MS = [3_000, 5_000, 10_000, 20_000, 30_000];
 /** Loading for longer than this counts as slow: say how old the list is. */
@@ -140,21 +164,34 @@ const SLOW_MS = 2_000;
  * phone (if any), then loaded from the server and kept live with PocketBase
  * realtime subscriptions. After a dropout it loads again, because realtime
  * doesn't deliver what was missed. Pages read from here and call
- * its methods; each method writes to PocketBase, applies the result locally
- * at once, and records an event in the log.
+ * its methods. Changes to the list and the stock go through a queue: they show
+ * at once and are sent in the background (see queue.ts). The rest writes to
+ * PocketBase directly. Every change records an event in the log.
  */
 class Household {
-  entries = $state<ListEntry[]>([]);
-  items = $state<ItemType[]>([]);
-  itemStores = $state<ItemStore[]>([]);
-  products = $state<Product[]>([]);
-  productStores = $state<ProductStore[]>([]);
-  categories = $state<Category[]>([]);
-  stores = $state<Store[]>([]);
-  units = $state<Unit[]>([]);
-  users = $state<User[]>([]);
+  /** What the server has confirmed. Replaced, never changed in place. */
+  #server = $state.raw<Records>(EMPTY);
+  /** Changes made here that the server hasn't confirmed, oldest first. */
+  pending = $state.raw<Op[]>([]);
+  /** The last attempt to send them failed. */
+  stuck = $state(false);
+  #view = $derived<View>(
+    this.pending.length
+      ? project(this.#server, this.pending, { household: this.#household, user: this.#user })
+      : this.#server
+  );
+
+  entries = $derived(this.#view.entries);
+  items = $derived(this.#view.items);
+  itemStores = $derived(this.#server.itemStores);
+  products = $derived(this.#server.products);
+  productStores = $derived(this.#server.productStores);
+  categories = $derived(this.#server.categories);
+  stores = $derived(this.#server.stores);
+  units = $derived(this.#server.units);
+  users = $derived(this.#server.users);
   /** Bought and undo-bought events of the last RHYTHM_DAYS days, for the usual rhythm. */
-  purchases = $state<PurchaseEvent[]>([]);
+  purchases = $derived<PurchaseEvent[]>(this.#view.purchases);
   /** Short-lived token for protected files (product photos). */
   fileToken = $state('');
   #fileTokenAt = 0;
@@ -212,8 +249,15 @@ class Household {
   #eventListeners = new Set<(e: AppEvent) => void>();
   #running: Promise<void> | undefined;
   #again = false;
-  /** Changes that arrive while a load is running; applied on top of its result. */
-  #during: Array<() => void> | null = null;
+  /** Per running load: changes that arrive meanwhile, applied on top of its result. */
+  #during = new Set<Array<() => void>>();
+  /** The server's records are current, so waiting changes can be sent. */
+  #fresh = false;
+  #flushing: Promise<void> | undefined;
+  /** Changes still being written to the phone's storage. */
+  #saving = new Map<string, Promise<unknown>>();
+  /** Changes the phone couldn't store: they only live as long as the app is open. */
+  #unsaved = new Set<string>();
   #retryTimer: ReturnType<typeof setTimeout> | undefined;
   #retries = 0;
   #saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -234,10 +278,13 @@ class Household {
     if (this.#uid) await this.stop();
     this.#uid = uid;
     this.error = '';
-    const stored = await snapshots.load<Records>(uid);
+    const [stored, ops] = await Promise.all([snapshots.load<Records>(uid), waiting.load(uid)]);
     if (this.#uid !== uid) return;
+    this.pending = ops;
+    // Ask the browser not to clear what's stored (granted to installed apps).
+    if (matchMedia('(display-mode: standalone)').matches) void navigator.storage?.persist?.();
     if (stored) {
-      Object.assign(this, { ...EMPTY, ...stored.data });
+      this.#server = { ...EMPTY, ...stored.data };
       this.syncedAt = stored.at;
       this.ready = true;
     }
@@ -276,8 +323,11 @@ class Household {
       } while (this.#again);
       this.#retries = 0;
       this.error = '';
+      this.#fresh = true;
+      void this.#flush();
     } catch (err) {
       if (this.#uid !== uid) return;
+      this.#fresh = false;
       this.error = isOffline(err) ? 'No connection to the server.' : (err as Error).message;
       this.retry();
     } finally {
@@ -299,7 +349,7 @@ class Household {
   async #load(uid: string) {
     const since = new Date(Date.now() - RHYTHM_DAYS * 86_400_000);
     const during: Array<() => void> = [];
-    this.#during = during;
+    this.#during.add(during);
     try {
       const [entries, items, itemStores, products, productStores, categories, stores, units, users, events] = await Promise.all([
         pb.collection('list_entries').getFullList(),
@@ -316,7 +366,7 @@ class Household {
             'created >= {:since} && item != "" && (type = "bought" || (type = "edited" && detail = "undo bought"))',
             { since }
           ),
-          fields: 'id,type,item,detail,created',
+          fields: 'id,type,item,detail,created,at',
           sort: 'created'
         })
       ]);
@@ -328,17 +378,16 @@ class Household {
         throw new Error('The server refused this session. Please sign in again.');
       }
       const purchases = events.map(toPurchase).filter((p) => p !== null);
-      const loaded: Records = { entries, items, itemStores, products, productStores, categories, stores, units, users, purchases };
-      Object.assign(this, loaded);
-      this.#during = null;
+      this.#server = { entries, items, itemStores, products, productStores, categories, stores, units, users, purchases };
+      this.#during.delete(during);
       for (const change of during) change();
       this.loadedAt = Date.now();
       this.syncedAt = this.loadedAt;
-      this.#store();
+      void this.#store();
       if (!this.fileToken) await this.refreshFileToken(true);
       if (this.#uid === uid) this.ready = true;
     } finally {
-      if (this.#during === during) this.#during = null;
+      this.#during.delete(during);
     }
   }
 
@@ -393,10 +442,10 @@ class Household {
   /** Change one of the lists, also on top of a load that is still running. */
   #set<K extends keyof Records>(key: K, change: (list: Records[K]) => Records[K]) {
     const run = () => {
-      (this as unknown as Records)[key] = change((this as unknown as Records)[key]);
+      this.#server = { ...this.#server, [key]: change(this.#server[key]) };
     };
     run();
-    this.#during?.push(run);
+    for (const during of this.#during) during.push(run);
     this.#changed();
   }
 
@@ -409,32 +458,32 @@ class Household {
   #changed() {
     this.syncedAt = Date.now();
     clearTimeout(this.#saveTimer);
-    this.#saveTimer = setTimeout(() => this.#store(), 500);
+    this.#saveTimer = setTimeout(() => void this.#store(), 500);
   }
 
   /** Write the copy for the next start without a connection. */
-  #store() {
+  async #store() {
     clearTimeout(this.#saveTimer);
     const uid = this.#uid;
     if (!uid || auth.user?.id !== uid) return;
-    const all = this as unknown as Records;
-    const keys = Object.keys(EMPTY) as (keyof Records)[];
-    const copy = Object.fromEntries(keys.map((k) => [k, $state.snapshot(all[k])]));
-    void snapshots.save(uid, this.syncedAt, copy);
+    await snapshots.save(uid, this.syncedAt, this.#server);
   }
 
   async stop() {
     this.#uid = '';
     clearTimeout(this.#retryTimer);
     clearTimeout(this.#saveTimer);
-    this.#during = null;
+    this.#fresh = false;
+    this.pending = [];
+    this.stuck = false;
     this.#running = undefined;
     this.#retries = 0;
     this.ready = false;
     this.needsSignIn = false;
     this.syncedAt = 0;
     this.error = '';
-    Object.assign(this, { ...EMPTY, fileToken: '' });
+    this.#server = EMPTY;
+    this.fileToken = '';
     await this.#unsubscribe();
   }
 
@@ -653,6 +702,7 @@ class Household {
 
   /** Create or update a product of an item, with its store offers. */
   async saveProduct(itemId: string, draft: ProductDraft, existing?: Product): Promise<Product> {
+    await this.#settle();
     const fields = {
       name: draft.name.trim(),
       pack_qty: draft.pack_qty || 0,
@@ -706,6 +756,7 @@ class Household {
   }
 
   async deleteProduct(product: Product) {
+    await this.#settle();
     await pb.collection('products').delete(product.id);
     this.#put('products', 'delete', product);
     this.#set('productStores', (list) => list.filter((o) => o.product !== product.id));
@@ -955,43 +1006,37 @@ class Household {
    * the list, bump its quantity. Generic and specific entries of the same
    * item are separate entries.
    */
-  async addItem(item: ItemType, opts: { fromStock?: boolean; product?: Product } = {}): Promise<ListEntry> {
+  async addItem(item: ItemType, opts: { fromStock?: boolean; product?: Product } = {}) {
     const product = opts.product;
     // A specific product counts in packs; a generic item in its usual amount.
-    const step = product ? 1 : item.default_qty || 1;
+    const qty = product ? 1 : item.default_qty || 1;
     const unit = product ? '' : item.default_unit;
     const existing = this.openEntryFor(item.id, product?.id ?? '');
-    if (existing) {
-      const updated = await pb.collection('list_entries').update(existing.id, { 'qty+': step });
-      this.#put('entries', 'update', updated);
-      await this.#log('added', { item, product, qty: step, unit: existing.unit });
-      return updated;
-    }
-    const created = await pb.collection('list_entries').create({
-      household: this.#household,
-      item: item.id,
-      product: product?.id ?? '',
-      qty: step,
-      unit,
-      from_stock: !!opts.fromStock,
-      added_by: this.#user
-    });
-    this.#put('entries', 'create', created);
-    await this.#log('added', {
-      item,
-      product,
-      qty: step,
-      unit,
-      detail: opts.fromStock ? 'from stock' : ''
-    });
-    return created;
+    await this.#change(
+      {
+        kind: 'add',
+        entry: newId(),
+        item: item.id,
+        product: product?.id ?? '',
+        label: '',
+        qty,
+        unit,
+        from_stock: !!opts.fromStock
+      },
+      this.#logBody('added', {
+        item,
+        product,
+        qty,
+        unit: existing?.unit ?? unit,
+        detail: opts.fromStock && !existing ? 'from stock' : ''
+      })
+    );
   }
 
   /** Put exactly this product on the list. */
-  async addProduct(product: Product): Promise<ListEntry | undefined> {
+  async addProduct(product: Product) {
     const item = this.itemById.get(product.item);
-    if (!item) return undefined;
-    return this.addItem(item, { product });
+    if (item) await this.addItem(item, { product });
   }
 
   /**
@@ -1000,55 +1045,55 @@ class Household {
    */
   async setEntryProduct(entry: ListEntry, productId: string) {
     if ((entry.product || '') === productId) return;
-    const item = this.itemById.get(entry.item);
-    const target = this.openEntryFor(entry.item, productId);
-    if (target && target.id !== entry.id) {
-      const merged = await pb.collection('list_entries').update(target.id, { 'qty+': entry.qty });
-      this.#put('entries', 'update', merged);
-      await pb.collection('list_entries').delete(entry.id);
-      this.#put('entries', 'delete', entry);
-    } else {
-      const updated = await pb.collection('list_entries').update(entry.id, { product: productId });
-      this.#put('entries', 'update', updated);
-    }
     const product = productId ? this.productById.get(productId) : undefined;
-    await this.#log('edited', { item, product, detail: product ? 'specific product' : 'any product' });
+    await this.#change(
+      { kind: 'product', entry: entry.id, product: productId },
+      this.#logBody('edited', {
+        item: this.itemById.get(entry.item),
+        product,
+        detail: product ? 'specific product' : 'any product'
+      })
+    );
   }
 
   /** A one-off entry: nothing is saved as an item type. */
   async addOnce(label: string) {
     const text = label.trim();
     if (!text) return;
-    const created = await pb.collection('list_entries').create({
-      household: this.#household,
-      label: text,
-      qty: 1,
-      added_by: this.#user
-    });
-    this.#put('entries', 'create', created);
-    await this.#log('added', { label: text, qty: 1 });
+    await this.#change(
+      { kind: 'add', entry: newId(), item: '', product: '', label: text, qty: 1, unit: '', from_stock: false },
+      this.#logBody('added', { label: text, qty: 1 })
+    );
   }
 
   /** Buy at store of a one-off entry ('' = any store). */
   async setEntryStore(entry: ListEntry, storeId: string) {
     if (entry.item || (entry.store || '') === storeId) return;
-    const updated = await pb.collection('list_entries').update(entry.id, { store: storeId });
-    this.#put('entries', 'update', updated);
-    await this.#log('edited', {
-      label: entry.label,
-      detail: storeId ? `buy at ${this.storeById.get(storeId)?.name ?? ''}` : 'any store'
-    });
+    await this.#change(
+      { kind: 'update', entry: entry.id, fields: { store: storeId } },
+      this.#logBody('edited', {
+        label: entry.label,
+        detail: storeId ? `buy at ${this.storeById.get(storeId)?.name ?? ''}` : 'any store'
+      })
+    );
   }
 
   async updateEntry(entry: ListEntry, changes: { qty: number; unit: string; note: string }) {
-    const updated = await pb.collection('list_entries').update(entry.id, changes);
-    this.#put('entries', 'update', updated);
-    await this.#log('edited', {
-      item: this.itemById.get(entry.item),
-      label: entry.label,
-      qty: changes.qty,
-      unit: changes.unit
-    });
+    // Only what was changed, so someone else's edit of the rest survives.
+    const fields: Partial<typeof changes> = {};
+    if (changes.qty !== entry.qty) fields.qty = changes.qty;
+    if (changes.unit !== entry.unit) fields.unit = changes.unit;
+    if (changes.note !== entry.note) fields.note = changes.note;
+    if (!Object.keys(fields).length) return;
+    await this.#change(
+      { kind: 'update', entry: entry.id, fields },
+      this.#logBody('edited', {
+        item: this.itemById.get(entry.item),
+        label: entry.label,
+        qty: changes.qty,
+        unit: changes.unit
+      })
+    );
   }
 
   /**
@@ -1056,50 +1101,42 @@ class Household {
    * list is filtered to one); tracked stock is back to OK.
    */
   async bought(entry: ListEntry, storeId = '') {
-    const updated = await pb.collection('list_entries').update(entry.id, { in_cart: true });
-    this.#put('entries', 'update', updated);
-    const item = this.itemById.get(entry.item);
-    if (item?.track_stock && item.stock_state !== 'ok') {
-      const i = await pb.collection('item_types').update(item.id, { stock_state: 'ok' });
-      this.#put('items', 'update', i);
-    }
-    await this.#log('bought', {
-      item,
-      product: this.entryProduct(entry),
-      label: entry.label,
-      qty: entry.qty,
-      unit: entry.unit,
-      store: storeId
-    });
+    await this.#change(
+      { kind: 'cart', entry: entry.id, item: entry.item },
+      this.#logBody('bought', {
+        item: this.itemById.get(entry.item),
+        product: this.entryProduct(entry),
+        label: entry.label,
+        qty: entry.qty,
+        unit: entry.unit,
+        store: storeId
+      })
+    );
   }
 
   async undoBought(entry: ListEntry) {
-    const updated = await pb.collection('list_entries').update(entry.id, { in_cart: false });
-    this.#put('entries', 'update', updated);
-    await this.#log('edited', {
-      item: this.itemById.get(entry.item),
-      label: entry.label,
-      detail: 'undo bought'
-    });
+    await this.#change(
+      { kind: 'uncart', entry: entry.id },
+      this.#logBody('edited', { item: this.itemById.get(entry.item), label: entry.label, detail: 'undo bought' })
+    );
   }
 
   /** Not needed after all: removed, not counted as a purchase. */
   async notNeeded(entry: ListEntry) {
-    await pb.collection('list_entries').delete(entry.id);
-    this.#put('entries', 'delete', entry);
-    await this.#log('not_needed', {
-      item: this.itemById.get(entry.item),
-      product: this.entryProduct(entry),
-      label: entry.label,
-      qty: entry.qty,
-      unit: entry.unit
-    });
+    await this.#change(
+      { kind: 'remove', entry: entry.id },
+      this.#logBody('not_needed', {
+        item: this.itemById.get(entry.item),
+        product: this.entryProduct(entry),
+        label: entry.label,
+        qty: entry.qty,
+        unit: entry.unit
+      })
+    );
   }
 
   async clearCart() {
-    const done = [...this.cart];
-    await Promise.all(done.map((e) => pb.collection('list_entries').delete(e.id)));
-    for (const e of done) this.#put('entries', 'delete', e);
+    if (this.cart.length) await this.#change({ kind: 'clear', entries: this.cart.map((e) => e.id) });
   }
 
   // ---- stock ---------------------------------------------------------------
@@ -1110,13 +1147,14 @@ class Household {
    */
   async setStock(item: ItemType, state: StockState): Promise<boolean> {
     if (item.stock_state === state) return false;
-    const updated = await pb.collection('item_types').update(item.id, { stock_state: state });
-    this.#put('items', 'update', updated);
-    await this.#log(state === 'out' ? 'used_up' : 'stock_changed', { item: updated, detail: state });
+    await this.#change(
+      { kind: 'stock', item: item.id, state },
+      this.#logBody(state === 'out' ? 'used_up' : 'stock_changed', { item, detail: state })
+    );
 
     const restock = state === 'out' || (state === 'low' && item.restock_at === 'low');
     if (restock && !this.open.some((e) => e.item === item.id)) {
-      await this.addItem(updated, { fromStock: true });
+      await this.addItem(item, { fromStock: true });
       return true;
     }
     return false;
@@ -1154,6 +1192,7 @@ class Household {
 
   /** Create or update an item type and its store rules. */
   async saveItem(draft: ItemDraft, existing?: ItemType): Promise<ItemType> {
+    await this.#settle();
     const fields = {
       name: draft.name.trim(),
       aliases: draft.aliases
@@ -1204,11 +1243,13 @@ class Household {
 
   /** Turn a one-off entry into a saved item type. */
   async convertEntry(entry: ListEntry, item: ItemType) {
+    await this.#settle();
     const updated = await pb.collection('list_entries').update(entry.id, { item: item.id, label: '', store: '' });
     this.#put('entries', 'update', updated);
   }
 
   async deleteItem(item: ItemType) {
+    await this.#settle();
     await pb.collection('item_types').delete(item.id);
     this.#put('items', 'delete', item);
     // The server removes its list entries and store rules (cascade).
@@ -1248,6 +1289,7 @@ class Household {
   }
 
   async addStore(name: string, type: string): Promise<Store> {
+    await this.#settle();
     const sort = Math.max(-1, ...this.stores.map((s) => s.sort)) + 1;
     const rec = await pb.collection('stores').create({
       household: this.#household,
@@ -1261,6 +1303,7 @@ class Household {
   }
 
   async updateStore(store: Store, changes: { name: string; type: string }) {
+    await this.#settle();
     const rec = await pb.collection('stores').update(store.id, {
       name: changes.name.trim(),
       type: changes.type.trim()
@@ -1271,6 +1314,7 @@ class Household {
 
   /** Deletes the store; the server removes its item rules and prices too. */
   async deleteStore(store: Store) {
+    await this.#settle();
     await pb.collection('stores').delete(store.id);
     this.#put('stores', 'delete', store);
     this.#set('itemStores', (list) => list.filter((r) => r.store !== store.id));
@@ -1279,6 +1323,7 @@ class Household {
   }
 
   async addCategory(name: string): Promise<Category> {
+    await this.#settle();
     const sort = Math.max(-1, ...this.categories.map((c) => c.sort)) + 1;
     const rec = await pb.collection('categories').create({
       household: this.#household,
@@ -1291,6 +1336,7 @@ class Household {
   }
 
   async renameCategory(category: Category, name: string) {
+    await this.#settle();
     const rec = await pb.collection('categories').update(category.id, { name: name.trim() });
     this.#put('categories', 'update', rec);
     await this.#log('edited', { label: rec.name, detail: 'category' });
@@ -1298,6 +1344,7 @@ class Household {
 
   /** Deletes the category; its items stay and show under "Other". */
   async deleteCategory(category: Category) {
+    await this.#settle();
     await pb.collection('categories').delete(category.id);
     this.#put('categories', 'delete', category);
     // The server clears the items' category reference; mirror it locally.
@@ -1307,12 +1354,14 @@ class Household {
 
   /** Move a store one place up (-1) or down (+1). */
   async moveStore(store: Store, delta: -1 | 1) {
+    await this.#settle();
     const order = await this.#reorder('stores', this.sortedStores, store.id, delta);
     if (order) this.#set('stores', () => order);
   }
 
   /** Move a category one place up (-1) or down (+1): the list's group order. */
   async moveCategory(category: Category, delta: -1 | 1) {
+    await this.#settle();
     const order = await this.#reorder('categories', this.sortedCategories, category.id, delta);
     if (order) this.#set('categories', () => order);
   }
@@ -1353,20 +1402,12 @@ class Household {
     return auth.user?.id ?? '';
   }
 
-  async #log(
+  /** The log record for something that happens now. */
+  #logBody(
     type: EventType,
-    e: {
-      item?: ItemType;
-      product?: Product;
-      label?: string;
-      qty?: number;
-      unit?: string;
-      detail?: string;
-      store?: string;
-    }
-  ) {
-    const rec = await pb.collection('events').create({
-      household: this.#household,
+    e: LogInput
+  ): LogBody {
+    return {
       type,
       item: e.item?.id ?? '',
       product: e.product?.id ?? '',
@@ -1375,10 +1416,232 @@ class Household {
       qty: e.qty ?? 0,
       unit: e.unit ?? '',
       store: e.store ?? '',
-      detail: e.detail ?? '',
-      user: this.#user
+      detail: e.detail ?? ''
+    };
+  }
+
+  async #log(type: EventType, e: LogInput) {
+    await this.#sendLog(newId(), new Date().toISOString(), this.#logBody(type, e));
+  }
+
+  /** Write a log record. Its id is fixed, so sending it again can't log twice. */
+  async #sendLog(id: string, at: string, log: LogBody) {
+    try {
+      const rec = await pb.collection('events').create({ id, at, household: this.#household, user: this.#user, ...log });
+      this.#addPurchase(rec);
+    } catch (err) {
+      if (!idTaken(err)) throw err;
+      this.#addPurchase({ ...log, id, at, created: at });
+    }
+  }
+
+  // ---- waiting changes (spec "Offline") ------------------------------------
+
+  /** Show a change at once, keep it on the phone, and send it when possible. */
+  async #change(change: Change, log?: LogBody) {
+    const uid = this.#uid;
+    const n = Math.max(Date.now(), (this.pending.at(-1)?.n ?? 0) + 1);
+    const op = { ...change, id: newId(), n, at: new Date().toISOString(), log } as Op;
+    this.pending = [...this.pending, op];
+    const saving = waiting.save(uid, op).then((key) => {
+      if (key === undefined) this.#unsaved.add(op.id);
     });
-    this.#addPurchase(rec);
+    this.#saving.set(op.id, saving);
+    await saving;
+    this.#saving.delete(op.id);
+    // Without current records, load first; that sends afterwards.
+    void (this.#fresh ? this.#flush() : this.sync());
+  }
+
+  /** Send what is waiting, one after the other, oldest first. */
+  #flush(): Promise<void> {
+    if (this.#flushing) return this.#flushing;
+    if (!this.#uid || !this.#fresh || !this.pending.length || auth.checkExpiry()) return Promise.resolve();
+    const uid = this.#uid;
+    if (auth.user?.id !== uid) return Promise.resolve();
+    // One tab at a time. A change another tab has sent is skipped below.
+    const work = navigator.locks
+      ? navigator.locks.request('shopapp-queue', () => this.#sendAll(uid))
+      : this.#sendAll(uid);
+    const run = work.finally(() => {
+      this.#flushing = undefined;
+      void this.#flush(); // something added in the last moment
+    });
+    this.#flushing = run;
+    return run;
+  }
+
+  async #sendAll(uid: string) {
+    let again = false;
+    while (this.#uid === uid && this.pending.length) {
+      const op = this.pending[0];
+      await this.#saving.get(op.id);
+      try {
+        if (!this.#unsaved.has(op.id) && (await waiting.gone(uid, op))) {
+          this.#finish(uid, op);
+          continue;
+        }
+        await this.#send(uid, op);
+        if (this.#uid !== uid) return;
+        this.#finish(uid, op);
+        this.stuck = false;
+        again = false;
+      } catch (err) {
+        if (this.#uid !== uid) return;
+        const status = (err as { status?: number }).status ?? 0;
+        try {
+          // No answer, or the server is in trouble: keep it and try later.
+          if (isOffline(err) || status === 429 || status >= 500) throw err;
+          // Refused. Because of the session? Then it waits for the next sign-in.
+          await auth.refresh();
+          if (auth.user?.id !== uid || auth.expired) return;
+          // Or because someone else was faster: look again, then try once more.
+          await this.#load(uid);
+          if (again) {
+            this.#finish(uid, op);
+            toast.show(`“${op.log?.label || 'A change'}” couldn’t be saved: ${(err as Error).message}`, 6000);
+          }
+          again = !again;
+        } catch {
+          this.#fresh = false;
+          this.stuck = true;
+          this.retry();
+          return;
+        }
+      }
+    }
+  }
+
+  /**
+   * Sent. The result goes into the stored copy before the change is forgotten:
+   * if the app is closed in between, the next start still has one of them.
+   */
+  #finish(uid: string, op: Op) {
+    this.pending = this.pending.filter((o) => o.id !== op.id);
+    void this.#store().then(() => waiting.remove(uid, op));
+  }
+
+  /**
+   * Send one change. The rules are those of `project()` in queue.ts, on the
+   * server's records. Every step can be repeated: the change may have arrived
+   * before although its answer didn't.
+   */
+  async #send(uid: string, op: Op) {
+    const entries = this.#server.entries;
+    const list = pb.collection('list_entries');
+    const cur = 'entry' in op ? entries.find((e) => e.id === op.entry) : undefined;
+    const update = async (id: string, fields: Record<string, unknown>) =>
+      this.#put('entries', 'update', await list.update(id, fields));
+    const remove = async (e: ListEntry) => {
+      await list.delete(e.id).catch((err) => {
+        if (err?.status !== 404) throw err;
+      });
+      this.#put('entries', 'delete', e);
+    };
+    const merge = async (e: ListEntry, twin: ListEntry) => {
+      if (!has(twin, op)) await update(twin.id, { 'qty+': e.qty, ops: mark(twin, op) });
+      await this.#redirect(uid, e.id, twin.id);
+      await remove(e);
+    };
+    const stock = async (id: string, state: StockState) => {
+      const item = this.#server.items.find((i) => i.id === id);
+      if (!item?.track_stock || item.stock_state === state) return;
+      this.#put('items', 'update', await pb.collection('item_types').update(id, { stock_state: state }));
+    };
+    const log = async () => {
+      if (!op.log) return;
+      // What it refers to may have been deleted meanwhile; the name stays.
+      const known = (records: Rec[], id: string) => (records.some((r) => r.id === id) ? id : '');
+      await this.#sendLog(op.id, op.at, {
+        ...op.log,
+        item: known(this.#server.items, op.log.item),
+        product: known(this.#server.products, op.log.product),
+        store: known(this.#server.stores, op.log.store)
+      });
+    };
+
+    switch (op.kind) {
+      case 'add': {
+        const done = addedTo(entries, op);
+        const twin = done ?? openTwin(entries, op.item, op.product);
+        if (twin) {
+          if (!done) await update(twin.id, { 'qty+': op.qty, ops: mark(twin, op) });
+          if (twin.id !== op.entry) await this.#redirect(uid, op.entry, twin.id);
+        } else {
+          const { entry: id, item, product, label, qty, unit, from_stock } = op;
+          const body = { id, item, product, label, qty, unit, from_stock, ops: [op.id] };
+          this.#put('entries', 'create', await list.create({ ...body, household: this.#household, added_by: this.#user }));
+        }
+        break;
+      }
+      case 'cart':
+        // Removed meanwhile: it was bought all the same, so it's logged.
+        if (cur && !cur.in_cart) await update(cur.id, { in_cart: true });
+        await stock(op.item, 'ok');
+        break;
+      case 'uncart':
+        if (cur?.in_cart) {
+          const twin = openTwin(entries, cur.item, cur.product || '', cur.id);
+          if (twin) await merge(cur, twin);
+          else await update(cur.id, { in_cart: false });
+        }
+        break;
+      case 'remove':
+        if (!cur || cur.in_cart) return; // gone already, or bought: Bought wins
+        await log(); // first, because afterwards nothing shows it was us
+        await remove(cur);
+        return;
+      case 'update':
+        if (!cur) return;
+        await update(cur.id, op.fields);
+        break;
+      case 'product':
+        if (!cur) break;
+        if ((cur.product || '') !== op.product) {
+          const twin = cur.in_cart ? undefined : openTwin(entries, cur.item, op.product, cur.id);
+          if (twin) await merge(cur, twin);
+          else await update(cur.id, { product: op.product });
+        }
+        break;
+      case 'clear':
+        await Promise.all(entries.filter((e) => e.in_cart && op.entries.includes(e.id)).map(remove));
+        break;
+      case 'stock':
+        await stock(op.item, op.state);
+        break;
+    }
+    await log();
+  }
+
+  /** Two entries were merged: later changes to the first go to the second. */
+  async #redirect(uid: string, from: string, to: string) {
+    const next = this.pending.map((op) => redirect(op, from, to));
+    const changed = next.filter((op, i) => op !== this.pending[i]);
+    // The first one is being sent and still needs its own entry id.
+    this.pending = [this.pending[0], ...next.slice(1)];
+    await Promise.all(changed.filter((op) => op.id !== this.pending[0].id).map((op) => waiting.save(uid, op)));
+  }
+
+  /**
+   * Items, products and stores are written directly and need a connection.
+   * What is waiting goes first, because they may refer to it.
+   */
+  async #settle() {
+    if (!this.pending.length) return;
+    await (this.#fresh ? this.#flush() : this.sync().then(() => this.#flush()));
+    if (this.pending.length) throw new Error('This needs a connection. Your changes to the list are kept.');
+  }
+
+  /** Before logging out: try to send what is waiting. Returns what's left. */
+  async sendWaiting(): Promise<number> {
+    if (connection.up) await this.#settle().catch(() => {});
+    return this.pending.length;
+  }
+
+  /** Logging out for good: forget changes that couldn't be sent. */
+  async discardWaiting() {
+    await waiting.clear(this.#uid);
+    this.pending = [];
   }
 }
 

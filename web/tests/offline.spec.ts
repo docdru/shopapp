@@ -133,3 +133,144 @@ test('logging out removes the stored list from the phone', async ({ browser }) =
   expect(await stored(anna)).toBe('[]');
   await expect(addField(anna)).toHaveCount(0);
 });
+
+// ---- changing the list without a connection --------------------------------
+
+test('two phones change the list offline and both sets of changes arrive', async ({ browser }) => {
+  const anna = await login(browser, ANNA);
+  const ben = await login(browser, BEN);
+  for (const label of ['Offline apples', 'Offline pears', 'Offline plums']) await addViaEnter(anna, label);
+  await visible(entry(ben, 'Offline plums'));
+  await readyForOffline(anna, 'Offline plums');
+
+  await anna.context().setOffline(true);
+  await ben.context().setOffline(true);
+
+  // Anna: buys apples, drops pears, writes a note on plums, adds bread.
+  await entry(anna, 'Offline apples').getByRole('button', { name: 'Bought' }).click();
+  await notNeeded(anna, 'Offline pears');
+  await entry(anna, 'Offline plums').locator('.rowmain').click();
+  await anna.getByLabel('Note').fill('ripe ones');
+  await anna.getByRole('button', { name: 'Save', exact: true }).click();
+  await addViaEnter(anna, 'Offline bread');
+  await visible(entry(anna, 'Offline bread'));
+  await expect(line(anna)).toContainText('4 changes waiting');
+
+  // The changes survive closing the app.
+  await expect.poll(() => stored(anna)).toContain('Offline bread');
+  await anna.reload();
+  await visible(entry(anna, 'Offline bread'));
+  await expect(entry(anna, 'Offline plums')).toContainText('ripe ones');
+  await expect(line(anna)).toContainText('4 changes waiting');
+
+  // Ben: doesn't need apples, buys pears, wants more plums.
+  await notNeeded(ben, 'Offline apples');
+  await entry(ben, 'Offline pears').getByRole('button', { name: 'Bought' }).click();
+  await entry(ben, 'Offline plums').locator('.rowmain').click();
+  await ben.getByRole('button', { name: 'More', exact: true }).click();
+  await ben.getByRole('button', { name: 'Save', exact: true }).click();
+
+  await anna.context().setOffline(false);
+  await expect(line(anna)).toHaveCount(0);
+  await ben.context().setOffline(false);
+  await expect(line(ben)).toHaveCount(0);
+
+  for (const page of [anna, ben]) {
+    // Bought wins over Not needed; note and quantity both survive.
+    await expect(page.getByTestId('cart-entry').filter({ hasText: 'Offline apples' })).toBeVisible();
+    await expect(entry(page, 'Offline plums')).toContainText('ripe ones');
+    await expect(entry(page, 'Offline plums')).toContainText('2×');
+    await visible(entry(page, 'Offline bread'));
+  }
+  // Both purchases are in the log, once, by whoever bought.
+  await ben.getByRole('link', { name: 'Log' }).click();
+  const bought = (who: string, what: string) =>
+    ben.getByTestId('event').filter({ hasText: new RegExp(`${who}\\s+bought\\s+${what}`) });
+  await expect(bought('Anna', 'Offline apples')).toHaveCount(1);
+  await expect(bought('Ben', 'Offline pears')).toHaveCount(1);
+  await ben.getByRole('link', { name: 'List' }).click();
+
+  await anna.getByRole('button', { name: 'Clear cart' }).click();
+  await notNeeded(anna, 'Offline plums');
+  await notNeeded(anna, 'Offline bread');
+  await expect(entry(ben, 'Offline')).toHaveCount(0);
+});
+
+test('a change whose answer got lost is not counted twice, and adding on two phones adds up', async ({ browser }) => {
+  const anna = await login(browser, ANNA);
+  // An item, so that adding it again raises the quantity.
+  await addField(anna).fill('Lost answer flour');
+  await anna.getByRole('option', { name: /as an item/ }).click();
+  await anna.getByRole('button', { name: 'Save and add to list' }).click();
+  await visible(entry(anna, 'Lost answer flour'));
+  await expect(entry(anna, 'Lost answer flour')).toContainText('1×');
+
+  // The server gets the next change, the phone never hears back.
+  let lost = 0;
+  await anna.context().route('**/api/collections/list_entries/records/*', async (route) => {
+    if (route.request().method() !== 'PATCH' || lost++) return route.continue();
+    await route.fetch();
+    await route.abort('connectionreset');
+  });
+  await addViaEnter(anna, 'Lost answer flour');
+  await expect(entry(anna, 'Lost answer flour')).toContainText('2×');
+  await expect(line(anna)).toContainText('1 change waiting');
+  await expect(line(anna)).toHaveCount(0, { timeout: 15_000 }); // tries again by itself
+  expect(lost).toBe(1);
+
+  const ben = await login(browser, BEN);
+  await expect(entry(ben, 'Lost answer flour')).toContainText('2×');
+
+  // Not on the list any more, and both add it without a connection: one
+  // entry, quantities added up. Anna's later note follows to that entry.
+  await notNeeded(ben, 'Lost answer flour');
+  await expect(entry(anna, 'Lost answer flour')).toHaveCount(0);
+  for (const page of [anna, ben]) {
+    await page.context().setOffline(true);
+    await addViaEnter(page, 'Lost answer flour');
+  }
+  await entry(anna, 'Lost answer flour').locator('.rowmain').click();
+  await anna.getByLabel('Note').fill('wholemeal');
+  await anna.getByRole('button', { name: 'Save', exact: true }).click();
+  await ben.context().setOffline(false);
+  await expect(line(ben)).toHaveCount(0);
+  await anna.context().setOffline(false);
+  await expect(line(anna)).toHaveCount(0);
+  for (const page of [anna, ben]) {
+    await expect(entry(page, 'Lost answer flour')).toHaveCount(1);
+    await expect(entry(page, 'Lost answer flour')).toContainText('2×');
+    await expect(entry(page, 'Lost answer flour')).toContainText('wholemeal');
+  }
+  await notNeeded(ben, 'Lost answer flour');
+});
+
+test('logging out with waiting changes asks first', async ({ browser }) => {
+  const anna = await login(browser, ANNA);
+  await anna.context().setOffline(true);
+  await addViaEnter(anna, 'Never sent');
+  await expect(line(anna)).toContainText('1 change waiting');
+  await anna.getByRole('button', { name: 'Account' }).click();
+  await anna.getByRole('button', { name: 'Log out' }).click();
+  await expect(anna.getByRole('alert')).toContainText('1 change hasn’t been sent yet');
+  await anna.getByRole('button', { name: 'Log out anyway' }).click();
+  await expect(anna).toHaveURL(/\/login$/);
+  await expect.poll(() => stored(anna)).toBe('[]');
+});
+
+test('changes made after the session ran out are sent after signing in again', async ({ browser }) => {
+  const anna = await login(browser, ANNA);
+  await readyForOffline(anna, ANNA.email);
+  await expireSession(anna);
+  await anna.reload();
+  await expect(line(anna)).toContainText('Signed out');
+  await addViaEnter(anna, 'Added while signed out');
+  await visible(entry(anna, 'Added while signed out'));
+  await line(anna).getByRole('link', { name: 'Sign in again' }).click();
+  await anna.getByLabel('Email').fill(ANNA.email);
+  await anna.getByLabel('Password').fill(ANNA.password);
+  await anna.getByRole('button', { name: 'Sign in', exact: true }).click();
+
+  const ben = await login(browser, BEN);
+  await visible(entry(ben, 'Added while signed out'));
+  await notNeeded(ben, 'Added while signed out');
+});
