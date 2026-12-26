@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { pb } from '#lib/pb.js';
+  import { auth } from '#lib/auth.svelte.js';
+  import { connection, isOffline } from '#lib/connection.svelte.js';
   import { data } from '#lib/data.svelte.js';
   import type { AppEvent } from '#lib/types.js';
 
@@ -8,7 +10,6 @@
   let events = $state<AppEvent[]>([]);
   let loading = $state(true);
   let error = $state('');
-  let unsubscribe: (() => Promise<void>) | undefined;
 
   const verbs: Record<AppEvent['type'], string> = {
     added: 'added',
@@ -20,23 +21,34 @@
     edited: 'edited'
   };
 
-  onMount(async () => {
+  // The log isn't stored on the phone: load it when the tab opens and after
+  // every full load (back online, back in the foreground).
+  const NEEDS_CONNECTION = 'The log needs a connection. It loads as soon as there is one.';
+
+  async function load() {
     try {
       const page = await pb.collection('events').getList(1, 100, { sort: '-created' });
       events = page.items;
-      unsubscribe = await pb.collection('events').subscribe('*', (e) => {
-        if (e.action === 'create') events = [e.record, ...events].slice(0, 200);
-      });
+      error = '';
     } catch (err) {
-      error = (err as Error).message;
+      error = isOffline(err) ? NEEDS_CONNECTION : (err as Error).message;
     } finally {
       loading = false;
     }
+  }
+
+  $effect(() => {
+    void data.loadedAt;
+    untrack(() => {
+      if (connection.up && !auth.expired) return void load();
+      error = auth.expired ? 'Sign in again to see the log.' : NEEDS_CONNECTION;
+      loading = false;
+    });
   });
 
-  onDestroy(() => {
-    unsubscribe?.().catch(() => {});
-  });
+  onMount(() =>
+    data.onEvent((e) => (events = [e, ...events.filter((x) => x.id !== e.id)].slice(0, 200)))
+  );
 
   function when(iso: string): string {
     const d = new Date(iso.replace(' ', 'T'));
@@ -67,7 +79,7 @@
 
 {#if loading}
   <p class="empty">Loading…</p>
-{:else if error}
+{:else if error && !events.length}
   <p class="error" role="alert">{error}</p>
 {:else}
   <section class="group">

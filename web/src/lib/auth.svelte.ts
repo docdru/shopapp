@@ -1,4 +1,6 @@
+import { isOffline } from './connection.svelte';
 import { pb } from './pb';
+import { snapshots } from './storage';
 import type { User } from './types';
 
 /** How the server lets users sign in (from the users auth-methods endpoint). */
@@ -45,7 +47,13 @@ function readPending(): Pending | null {
 
 // Reactive view of the PocketBase auth store.
 class Auth {
-  user = $state<User | null>(pb.authStore.isValid ? (pb.authStore.record as User) : null);
+  user = $state<User | null>(pb.authStore.token ? (pb.authStore.record as User) : null);
+  /**
+   * The session ran out (a phone that had no connection for days). The person
+   * stays known, so the stored list still shows; anything that needs the
+   * server waits until they sign in again.
+   */
+  expired = $state(!!pb.authStore.token && !pb.authStore.isValid);
   /** null until loaded (or when the server couldn't be asked). */
   methods = $state<SignInMethods | null>(null);
 
@@ -90,23 +98,46 @@ class Auth {
     if (error) return error === 'access_denied' ? 'cancelled' : 'provider';
     const code = params.get('code');
     if (!code) return 'provider';
+    const { token, record } = pb.authStore;
+    const expired = this.expired;
     pb.authStore.clear(); // never link the provider account to some other session
     try {
       await pb.collection('users').authWithOAuth2Code(PROVIDER, code, pending.codeVerifier, pending.redirectURL);
       return null;
     } catch (err) {
+      // Signing in again didn't work: back to the stored list as before.
+      if (expired) pb.authStore.save(token, record);
       const status = (err as { status?: number }).status;
       // 403: no account with that (verified) email, and sign-up is closed.
       if (status === 403) return 'no-account';
-      if (status === 0) return 'offline';
+      if (isOffline(err)) return 'offline';
       return 'provider'; // e.g. 400: the token exchange with the provider failed
     }
   }
 
   constructor() {
     pb.authStore.onChange(() => {
-      this.user = pb.authStore.isValid ? (pb.authStore.record as User) : null;
+      this.user = pb.authStore.token ? (pb.authStore.record as User) : null;
+      this.checkExpiry();
     });
+    // A 401 means the session is no longer valid, e.g. the password was
+    // changed on another device. Sign out, so the app shows the login page
+    // instead of failing on every action.
+    pb.afterSend = (response, data) => {
+      if (response.status === 401 && pb.authStore.isValid) this.#rejected();
+      return data;
+    };
+  }
+
+  /** The server refused the session: sign out and drop the stored list. */
+  #rejected() {
+    void snapshots.clear();
+    pb.authStore.clear();
+  }
+
+  /** A session runs out without any event, so ask before relying on it. */
+  checkExpiry(): boolean {
+    return (this.expired = !!pb.authStore.token && !pb.authStore.isValid);
   }
 
   async login(email: string, password: string) {
@@ -114,6 +145,7 @@ class Auth {
   }
 
   logout() {
+    void snapshots.clear();
     pb.authStore.clear();
   }
 
@@ -141,15 +173,16 @@ class Auth {
     await pb.collection('users').authWithPassword(user.email, next);
   }
 
-  /** Refresh the token on app start; logs out if the account is gone. */
+  /** Refresh the token on app start; logs out if the session was revoked. */
   async refresh() {
+    this.checkExpiry();
     if (!pb.authStore.isValid) return;
     try {
       await pb.collection('users').authRefresh();
     } catch (err: unknown) {
       // Offline: keep the cached session. Rejected: log out.
       const status = (err as { status?: number }).status;
-      if (status === 401 || status === 403 || status === 404) pb.authStore.clear();
+      if (status === 401 || status === 403 || status === 404) this.#rejected();
     }
   }
 }

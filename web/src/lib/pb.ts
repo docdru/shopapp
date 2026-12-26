@@ -1,4 +1,5 @@
 import PocketBase from 'pocketbase';
+import { timedFetch } from './connection.svelte';
 import type { TypedPocketBase } from './types';
 
 // The app is always served from the same origin as PocketBase
@@ -9,10 +10,5 @@ export const pb = new PocketBase('/') as TypedPocketBase;
 // Don't let the SDK cancel parallel requests to the same endpoint.
 pb.autoCancellation(false);
 
-// A 401 means the session is no longer valid, e.g. the password was changed
-// on another device. Sign out, so the app shows the login page instead of
-// failing on every action.
-pb.afterSend = (response, data) => {
-  if (response.status === 401 && pb.authStore.isValid) pb.authStore.clear();
-  return data;
-};
+// Every request has a time limit, so weak signal can't hang the app.
+pb.beforeSend = (url, options) => ({ url, options: { ...options, fetch: timedFetch } });
