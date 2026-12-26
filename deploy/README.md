@@ -283,6 +283,74 @@ sidebar → **`_externalAuths`**, one row per link (`recordRef` = the user's id)
 - **Locked out of the dashboard:** unaffected by single sign-on; reset the
   admin with `superuser upsert` (First setup, step 6).
 
+## Home AI
+
+An AI at home can read and change the shopping list through
+[MCP](https://modelcontextprotocol.io), the standard way to give an AI
+assistant tools. ShopApp has the MCP server built in, at
+`https://<your app>/api/mcp`. It can run on any machine that reaches the app
+over HTTPS. What it can and can't do is in [the spec](../docs/spec.md)
+("Home AI").
+
+1. **Account:** create one just for the AI (dashboard → *users* → *New record*,
+   name e.g. "Home AI", household "Family"). The Log then shows what the AI did.
+   Give it a long random password nobody needs to know: the AI doesn't use it.
+2. **Token:** generate one and put both into `/opt/shopapp/.env`:
+   ```sh
+   openssl rand -hex 32
+   ```
+   ```sh
+   MCP_TOKEN=<the generated token>
+   MCP_USER=<email of the AI's account>
+   ```
+   Take the current `compose.yml` from this folder too; it passes both on.
+3. **nginx:** add this line next to the other API paths in
+   `/etc/nginx/sites-available/shopapp.conf`, then
+   `sudo nginx -t && sudo systemctl reload nginx`:
+   ```nginx
+   location = /api/mcp { proxy_pass http://127.0.0.1:8090; }
+   ```
+   **Recommended if your home has a fixed IP address:** let only that one in,
+   so that a leaked token is useless anywhere else. Use this instead of the
+   line above:
+   ```nginx
+   location = /api/mcp { allow 192.0.2.10; deny all; proxy_pass http://127.0.0.1:8090; }
+   ```
+4. **Start:** `docker compose up -d`, then `docker compose logs app | grep mcp`
+   must say `[mcp] home AI access on`. A `WARNING` line says what is missing.
+5. **Connect the AI:** add an MCP server of the type "Streamable HTTP" (often
+   just "HTTP") with the address `https://<your app>/api/mcp` and the header
+   `Authorization: Bearer <token>`. Many clients take a config like this:
+   ```json
+   {
+     "mcpServers": {
+       "shopapp": {
+         "type": "http",
+         "url": "https://einkauf.example.com/api/mcp",
+         "headers": { "Authorization": "Bearer <token>" }
+       }
+     }
+   }
+   ```
+
+To check it without the AI (this lists what it can do):
+
+```sh
+curl -s https://einkauf.example.com/api/mcp -H "Authorization: Bearer $MCP_TOKEN" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+`404` = off (see the log) or the nginx line is missing; `401` = wrong token;
+`403` = nginx doesn't let that address in.
+
+**Clients that can't send a token:** Home Assistant's own MCP integration
+offers only OAuth sign-in, no field for a token (as of December 2026). Run a
+small MCP proxy at home that adds the header, reachable only by Home Assistant,
+and point the integration at the proxy.
+
+**New token, or lock the AI out:** change `MCP_TOKEN` (or empty it) and run
+`docker compose up -d`. The old token stops working at once.
+
 ## Updates
 
 Every merge to `main` publishes `ghcr.io/docdru/shopapp:latest`; tags
@@ -336,6 +404,7 @@ CLI command you run inside the container (e.g. `superuser upsert`) then needs
 | Admin | nginx passes only the API paths the app uses (allow-list), so the dashboard, the superuser login and the settings, backups and logs APIs aren't reachable from outside under any spelling; admin only via SSH tunnel. Long random superuser password (at least 12 characters); email MFA recommended. |
 | Accounts | No public sign-up, also not through single sign-on (`users.createRule` stays null). One login per family member. Passwords need at least 10 characters (checked by the server). Login is rate-limited per client IP; there is no lock-out after failed attempts, so the passwords themselves have to be hard to guess, or password sign-in switched off once everyone uses single sign-on (`PASSWORD_LOGIN=off`, refused by the server, not just hidden). |
 | Single sign-on | Optional OIDC provider (e.g. Authelia, which enforces 2FA), authorization code flow with PKCE (S256), code exchanged by the server with the client secret; the app checks the `state` it stored before leaving. Links only to an existing account, by an email the provider marks verified, so the provider's email addresses must be trustworthy. Lock-out guard keeps password sign-in on unless the provider is fully configured. Logging out of ShopApp doesn't log out of the provider. |
+| Home AI | Off unless `MCP_TOKEN` (at least 32 characters) and `MCP_USER` are set. The token opens only `/api/mcp`: the list, stock, and reading items, products and prices of that account's household. No deleting of items, no settings, no accounts, no photos. Wrong tokens get `401`, requests from web pages `403`; requests count towards the per-IP rate limit. Whoever has the token can change the list, so keep it like a password. The AI reads names and notes the family typed, and its provider may see them if the AI doesn't run locally. |
 | Data | Every collection is limited to signed-in users of the same household (checked server-side). The event log is append-only. |
 | Browser | Session token in localStorage, sent as an `Authorization` header. No cookies, so CSRF doesn't apply. XSS is limited by a strict Content-Security-Policy (no foreign scripts, connections only to our origin), plus `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy` and `Permissions-Policy` headers. |
 | Stored on the phone | For use offline the app keeps a copy of the household's lists, and changes it couldn't send yet, in the browser's IndexedDB (no photos, no event log). It is not encrypted beyond the phone's own protection. Logging out, a refused session or another person signing in removes the copy; unsent changes stay for the person who made them until they sign in again or log out. A phone that stays offline keeps showing its copy, also after its session ran out or was revoked: it only learns about that from the server. |

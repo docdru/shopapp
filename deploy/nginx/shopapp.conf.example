@@ -78,6 +78,10 @@ server {
     location ^~ /api/files/ { proxy_pass http://127.0.0.1:8090; }
     location = /api/realtime { proxy_pass http://127.0.0.1:8090; }
     location = /api/health { proxy_pass http://127.0.0.1:8090; }
+    # The home AI's MCP server (deploy/README.md → "Home AI"). It answers 404
+    # until MCP_TOKEN is set, and wants that token with every request. Leave
+    # this line out if you don't use it.
+    location = /api/mcp { proxy_pass http://127.0.0.1:8090; }
 
     # --- The app itself (static files, client-side routes) --------------------
     location / {

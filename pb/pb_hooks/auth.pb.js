@@ -16,6 +16,8 @@ onBootstrap((e) => {
   e.app.runAllMigrations();
 
   require(`${__hooks}/lib/auth-config.js`).apply(e.app);
+  // The home AI's access is set the same way (see mcp.pb.js): log if it's on.
+  require(`${__hooks}/lib/mcp.js`).announce(e.app);
 });
 
 // The first single sign-on links the provider account to the existing user

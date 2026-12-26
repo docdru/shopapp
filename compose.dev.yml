@@ -33,6 +33,8 @@ services:
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
       OIDC_NAME: ${OIDC_NAME:-}
       PASSWORD_LOGIN: ${PASSWORD_LOGIN:-on}
+      MCP_TOKEN: ${MCP_TOKEN:-}
+      MCP_USER: ${MCP_USER:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

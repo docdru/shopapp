@@ -15,7 +15,10 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$DOMAIN" \
   -keyout "$LE/live/$DOMAIN/privkey.pem" -out "$LE/live/$DOMAIN/fullchain.pem" 2>/dev/null
 openssl dhparam -dsaparam -out "$LE/ssl-dhparams.pem" 2048 2>/dev/null
 echo "ssl_protocols TLSv1.2 TLSv1.3;" > "$LE/options-ssl-nginx.conf"
-cp deploy/nginx/shopapp.conf.example "$WORK/conf.d/shopapp.conf"
+# Listen on 127.0.0.1 only: some CI machines run a proxy of their own on
+# 127.0.0.2:443, and nginx can't take 0.0.0.0:443 next to it.
+sed 's/^\( *listen \)443 /\1127.0.0.1:443 /' deploy/nginx/shopapp.conf.example > "$WORK/conf.d/shopapp.conf"
+grep -q '^ *listen 127\.0\.0\.1:443 ' "$WORK/conf.d/shopapp.conf" || { echo "FAIL no IPv4 listen line in the template"; exit 1; }
 
 docker run -d --name nginx-test --network host \
   -v "$LE:/etc/letsencrypt:ro" -v "$WORK/conf.d:/etc/nginx/conf.d:ro" nginx:stable >/dev/null
@@ -89,6 +92,13 @@ expect_status /api/collections/users/auth-methods GET 200
 # Single sign-on code exchange: 403 = reached PocketBase, which has no provider in this test.
 expect_status /api/collections/users/auth-with-oauth2 POST 403
 expect_status /api/files/token POST 401
+# Home AI: only this exact path, and only with the token (scripts/e2e-setup.sh).
+expect_status /api/mcp POST 401
+expect_status /api/mcp/ POST 404
+expect_status /api/MCP POST 404
+got=$(curl -ks -o /dev/null -w '%{http_code}' "$URL/api/mcp" -H 'content-type: application/json' \
+  -H 'Authorization: Bearer mcp-test-mcp-test-mcp-test-mcp-test' -d '{"jsonrpc":"2.0","id":1,"method":"ping"}')
+if [ "$got" = 200 ]; then echo "ok   MCP with token"; else echo "FAIL MCP with token -> $got (want 200)"; fail=1; fi
 
 headers=$(curl -ks -D - -o /dev/null "$URL/login" | tr -d '\r')
 for h in "strict-transport-security: max-age=31536000" \

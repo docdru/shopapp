@@ -21,7 +21,7 @@ https://github.com/user-attachments/assets/4feaf468-e1b0-4c41-8d1e-736bf7efb387
 | `docs/` | Spec and clickable prototype (snapshots of the living versions) |
 | `web/` | SvelteKit 3 + Svelte 5 + TypeScript frontend, built as a static PWA |
 | `pb/pb_migrations/` | PocketBase schema and seed data as JS migrations |
-| `pb/pb_hooks/` | Server-side JS hooks: sign-in settings from the environment (single sign-on, password on/off), applied at every start |
+| `pb/pb_hooks/` | Server-side JS hooks: sign-in settings from the environment (single sign-on, password on/off), applied at every start; the MCP server for a home AI (`/api/mcp`) |
 | `Dockerfile` | Builds the frontend and bundles it with PocketBase into one image |
 | `compose.dev.yml` | Local PocketBase for development |
 | `deploy/` | Production compose file, `.env` example and nginx site template |
@@ -80,11 +80,17 @@ each with a fresh PocketBase:
 bash scripts/e2e-oidc.sh ./pocketbase    # from the repo root, after pnpm build
 ```
 
+The MCP server for a home AI is tested by `web/tests/mcp.spec.ts`;
+`scripts/e2e-setup.sh` switches it on with a test token.
+
 ## Deployment
 
 See [deploy/README.md](deploy/README.md). In short: the server runs one
 container from `ghcr.io/docdru/shopapp`, bound to `127.0.0.1:8090`, and
 the existing nginx serves it over HTTPS.
+
+A home AI can use the shopping list through MCP: see
+[deploy/README.md → Home AI](deploy/README.md#home-ai).
 
 ## License
 
