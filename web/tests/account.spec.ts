@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { ANNA, BEN, CARLA, addViaEnter, diagnostics, entry, login, visible } from './helpers';
+import { ANNA, BEN, CARLA, addViaEnter, diagnostics, entry, login, notNeeded, visible } from './helpers';
 
 // Changing your own password (Account sheet). Uses Carla, who no other test
 // signs in as. Runs first (one worker, alphabetical).
@@ -64,6 +64,10 @@ test('change password: validation, other devices signed out, new password works'
   await tablet.getByLabel('Password').fill(NEW_PASSWORD);
   await tablet.getByRole('button', { name: 'Sign in' }).click();
   await visible(entry(tablet, 'After password change'));
+
+  // What was added on the old session was kept and is sent now.
+  await visible(entry(anna, 'From the old session'));
+  await notNeeded(anna, 'From the old session');
 
   // Tidy up the list.
   await entry(anna, 'After password change').locator('.rowmain').click();

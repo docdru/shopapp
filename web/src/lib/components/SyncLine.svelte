@@ -6,8 +6,10 @@
   // One quiet line above the page while what's shown may be out of date.
   // Nothing at all when everything is in sync.
   const state = $derived(
-    auth.expired ? 'Signed out' : !connection.up ? 'Offline' : data.slow ? 'Connecting…' : data.error ? 'Not up to date' : ''
+    auth.expired ? 'Signed out' : !connection.up ? 'Offline' : data.slow ? 'Connecting…' : data.error ? 'Not up to date' : data.stuck ? 'Not sent yet' : ''
   );
+
+  const waiting = $derived(data.pending.length);
 
   /** "14:05" today, else "24 Dec, 14:05". */
   function when(ms: number): string {
@@ -20,7 +22,9 @@
 
 {#if state}
   <div class="sync" data-testid="sync-line" role="status">
-    <span>{state} · last updated {when(data.syncedAt)}</span>
+    <span>{state} · last updated {when(data.syncedAt)}{waiting
+        ? ` · ${waiting} ${waiting === 1 ? 'change' : 'changes'} waiting`
+        : ''}</span>
     {#if auth.expired}<a class="btn" href="/login">Sign in again</a>{/if}
   </div>
 {/if}

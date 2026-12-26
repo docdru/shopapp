@@ -3,7 +3,7 @@
   import { pb } from '#lib/pb.js';
   import { auth } from '#lib/auth.svelte.js';
   import { connection, isOffline } from '#lib/connection.svelte.js';
-  import { data } from '#lib/data.svelte.js';
+  import { data, eventTime } from '#lib/data.svelte.js';
   import type { AppEvent } from '#lib/types.js';
 
   // Newest-first activity: who did what, when. Live while the tab is open.
@@ -50,8 +50,11 @@
     data.onEvent((e) => (events = [e, ...events.filter((x) => x.id !== e.id)].slice(0, 200)))
   );
 
-  function when(iso: string): string {
-    const d = new Date(iso.replace(' ', 'T'));
+  // By when it happened: a change made offline arrives later.
+  const sorted = $derived([...events].sort((a, b) => eventTime(b) - eventTime(a)));
+
+  function when(ms: number): string {
+    const d = new Date(ms);
     return (
       d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }) +
       ' ' +
@@ -83,9 +86,9 @@
   <p class="error" role="alert">{error}</p>
 {:else}
   <section class="group">
-    {#each events as e (e.id)}
+    {#each sorted as e (e.id)}
       <div class="row" data-testid="event">
-        <span class="when">{when(e.created)}</span>
+        <span class="when">{when(eventTime(e))}</span>
         <div class="rowmain">
           <div>
             <b>{who(e)}</b>

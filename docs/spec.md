@@ -1,6 +1,6 @@
 <!--
 Snapshot of the living spec. Source of truth: https://claude.ai/artifact/DPjmRyRE4V32geGviEx4hQ
-Exported 2026-12-25 (v0.14; plus the rename in v0.12.2, which this file had already; the author mention is left out). Refresh this file whenever the spec changes; see docs/README.md.
+Exported 2026-12-25 (v0.15; plus the rename in v0.12.2, which this file had already; the author mention is left out). Refresh this file whenever the spec changes; see docs/README.md.
 -->
 
 # ShopApp – Spec
@@ -45,8 +45,8 @@ The **ItemType** is the centre: list entries, stock, store rules and (later) bar
 | ItemStore | itemType, store, rule (preferred / avoid), reason | e.g. Bread – avoid at Aldi – "kids don't like it". |
 | Product | itemType, name (brand + variant), packSize, verdict (preferred / ok / don't buy), reason, photo (optional), barcode (phase 3) | Many products → one item type. Pack size ("1 kg", "60 tabs", "20 loads") gives a price per unit. The photo shows which pack to grab. |
 | ProductStore | product, store, lastPrice, priceSeenAt, dontBuyHere, reason | Price per store plus a store-specific verdict ("too pricey here"). Updated when someone records a price at purchase. |
-| ListEntry | itemType **or** free text (one-off), optional specific product, optional store (one-offs only: “Buy at”), quantity + unit, note, addedBy, addedAt, state (open / bought), fromStock | One open entry per item type and product (generic and specific entries of the same item can coexist); adding again bumps quantity. One-off entries have no item type and disappear when cleared or removed. |
-| Event | type (added / bought / not needed / used up / stock changed / created / edited), itemType + its name at the time (or one-off text), product?, store?, price?, quantity, detail (e.g. new stock state), user, timestamp | Append-only. Purchases with a price update ProductStore. One-offs never feed suggestions. |
+| ListEntry | itemType **or** free text (one-off), optional specific product, optional store (one-offs only: “Buy at”), quantity + unit, note, addedBy, addedAt, state (open / bought), fromStock, last change ids | One open entry per item type and product (generic and specific entries of the same item can coexist); adding again bumps quantity. One-off entries have no item type and disappear when cleared or removed. |
+| Event | type (added / bought / not needed / used up / stock changed / created / edited), itemType + its name at the time (or one-off text), product?, store?, price?, quantity, detail (e.g. new stock state), user, timestamp (when it happened on the phone, and when it arrived) | Append-only. Purchases with a price update ProductStore. One-offs never feed suggestions. |
 | User | name, colour | Family members, one login each. Every record belongs to a household. |
 
 Stock rules: marking an item *out* (or *low*, if the item opts in) adds it to the list. *Bought* sets stock back to *ok* and logs a purchase. *Not needed* removes the entry and logs that, without touching stock or purchase history.
@@ -101,13 +101,17 @@ Four tabs on a phone-first layout: **List**, **Stock**, **Items**, **Log**. The 
 - Sessions are as today: a device stays signed in until it logs out or its session is revoked, so the second factor is asked at sign-in, not at every use. Logging out of ShopApp doesn't log out of the provider.
 - The admin (PocketBase superuser) is not part of this: still password only, still reachable only through the SSH tunnel.
 
-**Offline** (since v0.14)
+**Offline** (viewing since v0.14, changing the list since v0.15)
 
 - The phone keeps a copy of the list, stock, items, products, prices and stores. The app opens with that copy at once and brings it up to date when the server answers, so it also opens without a connection. The Log and product photos aren't stored and need a connection.
 - While what's shown may be out of date, one line above the page says so: “Offline · last updated 14:05”, “Connecting…” when the server is slow to answer. With everything in sync there is no line.
 - Requests have a time limit, so weak signal can't hang the app. It tries again by itself, and at once when the phone is back online or the app comes to the foreground. After a dropout it loads everything again, so changes made by others meanwhile aren't missed.
 - A session that ran out (no connection for days) keeps showing the stored list with “Signed out · Sign in again”. The sign-in, and so the second factor, is only needed once there is a connection. A session the server refuses (password changed, sign-ins invalidated) goes to the login page as before.
 - Logging out, a refused session or someone else signing in removes the copy from the phone.
+- The list and the stock can be changed without a connection: add, Bought, Undo, Not needed, quantity, unit, note, Which one?, Buy at, Clear cart and ok / low / out. A change shows at once, is kept on the phone, and is sent in order as soon as there is a connection and the app is open. The line above the page counts what is waiting (“3 changes waiting”). Items, products, stores and categories can only be edited with a connection.
+- Waiting changes survive closing the app and a session that ended, and are only sent for the person who made them. Logging out with waiting changes asks first, because they are lost then.
+- When family members changed the same thing: added by both → one entry, quantities added up. Bought and Not needed → Bought wins, and the purchase is logged even if the entry is gone. Different fields of an entry → both are kept; the same field, or the stock state → the last one to arrive wins. An undone Bought joins an entry that was added again meanwhile.
+- The Log shows when something happened on the phone, not when it was sent, and suggestions use that time too.
 
 **Account**
 
@@ -143,7 +147,7 @@ Decided on 2026-10-30. The code lives in [docdru/shopapp](https://github.com/doc
 | --- | --- | --- |
 | Backend & DB | PocketBase 0.40 (single binary, SQLite); schema as JS migrations in the repo | Auth, REST API and realtime built in; backup = one folder |
 | Frontend | SvelteKit 3 + Svelte 5 + TypeScript, built as a static PWA that PocketBase serves | One process, one port; installs from Chrome on Android |
-| Sync | Realtime subscriptions (Server-Sent Events); service worker caches the app shell; the data is stored in IndexedDB for use offline | Two people shopping see ticks instantly; the list opens without signal |
+| Sync | Realtime subscriptions (Server-Sent Events); service worker caches the app shell; the data and changes waiting to be sent are stored in IndexedDB for use offline | Two people shopping see ticks instantly; the list opens and can be changed without signal |
 | Accounts | One login per family member, grouped into a household; no public sign-up | Log shows who did what; admin creates accounts |
 | Hosting | One Docker container on 127.0.0.1:8090 behind the existing nginx (Let's Encrypt, port 443); admin dashboard only via SSH tunnel, nginx lets through only the API paths the app uses; non-root container, strict CSP and security headers | Fits the existing public server |
 | Releases | GitHub Actions builds amd64/arm64 images to ghcr.io; server runs `docker compose pull && up -d` | Migrations run on start |
@@ -170,6 +174,7 @@ Spec and [clickable prototype](https://claude.ai/artifact/9QkWqMkrRvH2H3bqnyfAUK
 
 | Date | Version | Change |
 | --- | --- | --- |
+| 2026-12-25 | v0.15 | App: change the list and the stock without a connection. Changes show at once, wait on the phone and are sent later; rules for changes made by several people; waiting changes are counted in the line above the page; logging out with waiting changes asks first. Data model: Event has the time it happened, ListEntry remembers its last change ids (so nothing is counted twice). Prototype unchanged. |
 | 2026-12-25 | v0.14 | App: offline viewing. The list opens from a copy on the phone, with a line saying how old it is; time limits on requests; catches up after a dropout; a session that ran out keeps the stored list and asks to sign in again. New Offline section under Screens & flows. Prototype unchanged (it has no server). |
 | 2026-11-22 | v0.13 | App: single sign-on through any OIDC provider (Authelia first) so the provider can require 2FA. Password sign-in stays as a configurable fallback and for moving users over, and can be switched off afterwards; default is password only. New Sign-in section under Screens & flows, new Tech stack row. Account sheet hides Change password while password sign-in is off. Prototype unchanged (it has no login page). |
 | 2026-11-14 | v0.12.3 | Security review: the server now enforces the 10-character password minimum the account sheet already asked for (admin: 12); nginx lets through only the API paths the app uses, so the admin login is no longer reachable from outside under the collection's id or another letter case. No change to screens. Prototype unchanged. |
