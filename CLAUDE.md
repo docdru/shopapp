@@ -78,4 +78,5 @@ All collections except `units` carry `household` and use the rules
 - Keep UI phone-first, one-handed, and big tap targets. Colors and tokens are in `web/src/app.css`, matching the prototype.
 - English UI strings for now. Plain CSS in components, no UI framework.
 - Work on branches, open PRs against `main`. CI must be green.
+- **Releases:** the version is the spec's (sync log), with a patch number: spec v0.16 → `v0.16.0`. Set it in `web/package.json` in a PR; after the merge, tag that commit `vX.Y.Z` (CI publishes the image under the same tag) and write a GitHub release with any steps needed on the server.
 - **Spec sync:** the spec, the prototype and the code stay in sync. A PR that changes behaviour or the data model also updates the spec, and the prototype if it's affected. Log every change in the spec's "Prototype sync log", and refresh the snapshots in `docs/` in the same PR.

@@ -364,7 +364,7 @@ docker compose pull && docker compose up -d
 ```
 
 Pending schema migrations run automatically when the container starts. To pin
-a version, set `APP_TAG=v0.1.0` in `.env`.
+a version, set `APP_TAG=v0.16.0` in `.env`.
 
 **The nginx site is not part of the image.** When `nginx/shopapp.conf.example`
 changes in the repository (the release notes or the PR say so), copy the
