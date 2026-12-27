@@ -354,7 +354,10 @@ and point the integration at the proxy.
 ## Updates
 
 Every merge to `main` publishes `ghcr.io/docdru/shopapp:latest`; tags
-`vX.Y.Z` publish matching versions.
+`vX.Y.Z` publish matching versions and leave `latest` alone. When merges land
+close together, only the build of the newest one becomes `latest`. If that
+build fails, `latest` stays on the previous image until a build of the newest
+commit passes (re-run it, or merge a fix).
 
 ```sh
 docker compose pull && docker compose up -d
