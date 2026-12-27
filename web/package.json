@@ -2,7 +2,7 @@
   "name": "shopapp-web",
   "license": "MIT",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.16.0",
   "type": "module",
   "imports": {
     "#lib/*": "./src/lib/*"
