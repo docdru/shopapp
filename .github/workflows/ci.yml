@@ -180,11 +180,14 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
+          # `latest` is set by the last step, never here. Without this line a
+          # v* tag would move it too, even a tag on an old commit.
+          flavor: latest=false
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
             type=sha
             type=semver,pattern=v{{version}}
-      - uses: docker/build-push-action@v7
+      - id: push
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: app
@@ -194,3 +197,19 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # Two merges close together build at the same time and finish in any order.
+      # Only the build of the newest commit on main may move `latest`; an older
+      # one (or a later re-run of it) keeps just its sha-* tag.
+      - name: Point latest at this image if it is the newest commit on main
+        if: github.ref == 'refs/heads/main'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          tip=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [ "$tip" = "$GITHUB_SHA" ]; then
+            docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          elif [ -n "$tip" ]; then
+            echo "::notice::main has moved on to $tip, so latest is left to that build."
+          else
+            echo "::error::Could not read the newest commit on main."; exit 1
+          fi
