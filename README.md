@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/4feaf468-e1b0-4c41-8d1e-736bf7efb387
 | `compose.dev.yml` | Local PocketBase for development |
 | `deploy/` | Production compose file, `.env` example and nginx site template |
 | `.github/workflows/ci.yml` | Checks, builds, and publishes the image to ghcr.io |
-| `.github/workflows/ai-review.yml`, `.github/ai-review.toml` | AI review of every PR by the shared action [docdru/ai-review](https://github.com/docdru/ai-review) (Mistral API). Needs the `MISTRAL_API_KEY` secret. The toml holds this project's review instructions, reference docs and model; it is read from `main`, so test a change with the action's `--dry-run --config` first |
+| `.github/workflows/ai-review.yml`, `.github/ai-review.toml` | AI review of every PR by the shared action [docdru/ai-review](https://github.com/docdru/ai-review) (Mistral API). Needs the `MISTRAL_API_KEY` secret. The toml holds this project's review instructions, reference docs and model; it is read from `main`, so test a change with the action's `--dry-run --config` first. Set the repository variable `AI_REVIEW_AUTO` to `off` to stop automatic reviews; the PR label `ai-review` still starts one |
 
 ## Development
 
