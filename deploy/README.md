@@ -96,8 +96,11 @@ confirm you see `data.db`.
 - **Unlocked automatically** (key file, systemd unit or similar): make the
   container wait for it. Docker's restart policy doesn't retry a failed start.
   The simplest approach: set `restart: "no"` in `compose.yml`, and add
-  `docker compose -f /opt/shopapp/compose.yml up -d` as the last step of
-  whatever unlocks the drive (e.g. `ExecStartPost=` in its systemd unit).
+  `docker compose --project-directory /opt/shopapp up -d` as the last step of
+  whatever unlocks the drive (e.g. `ExecStartPost=` in its systemd unit). Don't
+  name the file with `-f`: Compose would then skip `compose.override.yml`, where
+  tap-deploy (see [Updates](#updates)) pins the installed version, and start
+  another image.
 
 ### What `PB_ENCRYPTION_KEY` adds
 
@@ -366,10 +369,34 @@ build of the newest commit passes (re-run it, or merge a fix).
 
 **With [tap-deploy](https://github.com/docdru/tap-deploy):** it installs only
 releases, and only if the signature names this repository's `release.yml` at
-exactly that version tag. The image tag has the same `v` as the git tag, which
-differs from its default (see `git_tag` and `image_tag` there).
+exactly that version tag. The entry in its `helper.toml`:
 
-**By hand:** set the version in `.env`, e.g. `APP_TAG=v0.16.1`, then:
+```toml
+[apps.shopapp]
+title = "ShopApp"
+dir = "/opt/shopapp"
+services = ["app"]
+
+[apps.shopapp.update]
+workflow = "docdru/shopapp/.github/workflows/release.yml"
+images = { app = "ghcr.io/docdru/shopapp" }
+image_tag = "v{version}"
+backup = ["pb_data/data.db", "pb_data/auxiliary.db"]
+starting_version = "0.16.0"
+```
+
+- `image_tag`: the image tag has the same `v` as the git tag.
+- `backup`: single files, relative to `dir`, with no `..` and no symlinked folder
+  on the way. So the data folder must be below the folder with `compose.yml`.
+  With `PB_DATA_DIR` somewhere else, as in `.env.example`, these paths don't
+  work. The copies go to tap-deploy's `state_dir`: keep that on the encrypted
+  drive too.
+- `starting_version`: needed while the server runs `latest`, which has no
+  version in it. Put in the version it corresponds to.
+- After the first update, `compose.override.yml` decides which image runs, and
+  `APP_TAG` no longer has an effect.
+
+**By hand** (without tap-deploy): set the version in `.env`, e.g. `APP_TAG=v0.16.1`, then:
 
 ```sh
 docker compose pull && docker compose up -d
@@ -395,11 +422,14 @@ Pending schema migrations run automatically when the container starts.
 
 ### Going back to the version before
 
-Migrations have already changed the database, so put back the image **and** the
-two databases from before the update, `data.db` and `auxiliary.db`, with the
-container stopped. Delete leftover `-wal` and `-shm` files next to them: they
-belong to the newer databases. Everything entered since the update is lost, and
-passwords changed since then are the old ones again.
+Everything entered since the update is lost, and passwords changed since then
+are the old ones again.
+
+- **tap-deploy** ("Go back") puts back the image and the files listed in `backup`.
+- **By hand:** migrations may have changed the database, so put back the image
+  **and** `data.db` and `auxiliary.db` from before the update, with the container
+  stopped. Delete leftover `-wal` and `-shm` files next to them: they belong to
+  the newer databases.
 
 Photos (`storage/`) are not part of those databases:
 
@@ -408,7 +438,8 @@ Photos (`storage/`) are not part of those databases:
   deleted the old file, but the restored database still names it. The product
   shows a broken picture until someone adds the photo again.
 
-If that matters, also put back `storage/` from a backup.
+tap-deploy can't copy folders, so it can't back up `storage/`. If such a photo
+matters, take it from your own [backup](#backups).
 
 ### nginx
 
