@@ -3,8 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
-    tags: ["v*"]
+    branches: [main] # version tags: release.yml
 
 env:
   PB_VERSION: "0.40.6"
@@ -161,31 +160,14 @@ jobs:
           tags: shopapp:test
           cache-from: type=gha
       - name: Smoke-test the image (non-root, hardened flags, encrypted settings)
-        run: |
-          fail() { echo "::error::$1"; docker logs app 2>&1 | tail -30 | sed 's/^/::error::log: /'; exit 1; }
-          key=$(openssl rand -hex 16)
-          docker run -d --name app -p 127.0.0.1:8090:8090 \
-            --security-opt no-new-privileges:true --cap-drop ALL \
-            -e PB_ENCRYPTION_KEY="$key" shopapp:test || fail "docker run failed"
-          for _ in $(seq 1 30); do curl -fs http://127.0.0.1:8090/api/health >/dev/null && break; sleep 1; done
-          curl -fs http://127.0.0.1:8090/api/health >/dev/null || fail "health check failed"
-          curl -fs http://127.0.0.1:8090/login | grep -qi 'content-security-policy' || fail "no CSP meta tag in /login"
-          uid=$(docker exec app id -u) || fail "docker exec failed"
-          [ "$uid" = "10001" ] || fail "container runs as uid $uid, expected 10001"
-          docker exec app /pb/pocketbase superuser upsert ci@example.com ci-password-123456 \
-            --dir /pb/pb_data --encryptionEnv=PB_ENCRYPTION_KEY \
-            || fail "superuser upsert failed"
-          echo "image smoke test OK"
+        run: bash scripts/smoke-image.sh shopapp:test
       - id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
-          # `latest` is set by the last step, never here. Without this line a
-          # v* tag would move it too, even a tag on an old commit.
+          # `latest` is set by the last step, never here.
           flavor: latest=false
-          tags: |
-            type=sha
-            type=semver,pattern=v{{version}}
+          tags: type=sha
       - id: push
         uses: docker/build-push-action@v7
         with:

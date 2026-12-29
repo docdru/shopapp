@@ -1,0 +1,179 @@
+# Builds, smoke-tests, signs and publishes the image of a version. Runs for
+# pushed tags like v1.2.3 only: the signature then names exactly this file at
+# exactly this tag, which is what tap-deploy checks before it installs an
+# update. Don't add workflow_dispatch or workflow_call, and don't move the
+# signing job to another file.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"] # GitHub's own patterns: + is "one or more", . is a dot
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  checks:
+    name: Version, main and CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read # the result of ci.yml
+    outputs:
+      server-files: ${{ steps.server-files.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # main and the previous version tag
+      - name: The tag matches web/package.json
+        run: |
+          version=$(jq -r .version web/package.json)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but web/package.json says $version."; exit 1
+          fi
+      - name: The commit is on main
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::The tagged commit isn't on main."; exit 1
+          fi
+      # tap-deploy replaces only the image, so the notes must name these.
+      - name: Which files on the server changed since the last version
+        id: server-files
+        run: |
+          last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null) || exit 0
+          changed=$(git diff --name-only "$last" HEAD -- deploy/compose.yml deploy/.env.example deploy/nginx | paste -sd ' ')
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+      # The full test suite runs in ci.yml for every push to main. A tag may
+      # come minutes after the merge, so wait for that run.
+      - name: CI passed for this commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for try in $(seq 1 50); do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA" \
+              --jq '.workflow_runs[0] | if . == null then "none" elif .status == "completed" then .conclusion else "running" end') || result=unknown
+            case "$result" in
+              success) echo "CI passed."; exit 0 ;;
+              running|unknown) ;;
+              none) if [ "$try" -ge 5 ]; then
+                echo "::error::ci.yml never ran for this commit on main. Tag the newest commit of a merge."; exit 1
+              fi ;;
+              *) echo "::error::CI on main ended with: $result. Fix it or re-run it, then re-run this workflow."; exit 1 ;;
+            esac
+            sleep 30
+          done
+          echo "::error::CI on main is still not done. Re-run this workflow when it has passed."; exit 1
+
+  image:
+    name: Build, test, sign, publish
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # the identity cosign signs with
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+      # No shared cache anywhere in this job: other workflow runs can write to it.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          cache-image: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: This version isn't published yet
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::error::$IMAGE:$GITHUB_REF_NAME exists already. A published version never changes: release a new one."; exit 1
+          fi
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false # latest belongs to ci.yml
+          tags: type=semver,pattern=v{{version}}
+      # Pushed without a tag, so nothing points to it until it is tested and signed.
+      - id: build
+        name: Build and push by digest
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: app
+          platforms: linux/amd64,linux/arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Smoke-test exactly this image (amd64)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: bash scripts/smoke-image.sh "$IMAGE@$DIGEST"
+      # The digest is the index of both platforms, which is what the tag points to.
+      - name: Sign, and check the signature the way tap-deploy does
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign sign --yes "$IMAGE@$DIGEST"
+          cosign verify "$IMAGE@$DIGEST" \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$GITHUB_REF_NAME" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-github-workflow-trigger push >/dev/null
+      - name: Set the version tag, last
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker buildx imagetools create --tag "$IMAGE:$GITHUB_REF_NAME" "$IMAGE@$DIGEST"
+          tagged=$(docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME" --format '{{.Manifest.Digest}}')
+          if [ "$tagged" != "$DIGEST" ]; then
+            echo "::error::$GITHUB_REF_NAME leads to $tagged, but $DIGEST was signed."; exit 1
+          fi
+          echo "Published \`$IMAGE:$GITHUB_REF_NAME\` (\`$DIGEST\`)" >> "$GITHUB_STEP_SUMMARY"
+
+  # A job of its own: it may write to the repository, so it must not be able to sign.
+  notes:
+    name: GitHub release
+    needs: [checks, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # Usually the release exists already, because publishing it created the tag.
+      # GitHub's own notes also name the author of every pull request; only the
+      # titles are kept.
+      - name: Create the GitHub release, unless there is one already
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHANGED: ${{ needs.checks.outputs.server-files }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            if [ -n "$CHANGED" ]; then
+              echo "::warning::Changed since the last version: $CHANGED. If the server needs that, the release notes must say so at the top."
+            fi
+            exit 0
+          fi
+          all=$(gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" -q .body)
+          notes=$(sed -nE 's|^\* (.*) by @[^ ]+ in https://[^ ]+/pull/([0-9]+)$|- \1 (#\2)|p' <<< "$all")
+          notes=${notes:-No pull requests since the last version.}
+          if [ -n "$CHANGED" ]; then
+            notes="**Before you update:** these files changed since the last version, and an update replaces only the image. Compare them with yours: $CHANGED"$'\n\n'"$notes"
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "$notes"

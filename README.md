@@ -25,7 +25,8 @@ https://github.com/user-attachments/assets/4feaf468-e1b0-4c41-8d1e-736bf7efb387
 | `Dockerfile` | Builds the frontend and bundles it with PocketBase into one image |
 | `compose.dev.yml` | Local PocketBase for development |
 | `deploy/` | Production compose file, `.env` example and nginx site template |
-| `.github/workflows/ci.yml` | Checks, builds, and publishes the image to ghcr.io |
+| `.github/workflows/ci.yml` | Checks every PR and `main`; publishes `latest` and `sha-…` images from `main` to ghcr.io |
+| `.github/workflows/release.yml` | Builds, tests, signs (cosign) and publishes the image of a version tag `vX.Y.Z` |
 | `.github/workflows/ai-review.yml`, `.github/ai-review.toml` | AI review of every PR by the shared action [docdru/ai-review](https://github.com/docdru/ai-review) (Mistral API). Needs the `MISTRAL_API_KEY` secret. The toml holds this project's review instructions, reference docs and model; it is read from `main`, so test a change with the action's `--dry-run --config` first. Set the repository variable `AI_REVIEW_AUTO` to `off` to stop automatic reviews; the PR label `ai-review` still starts one |
 
 ## Development

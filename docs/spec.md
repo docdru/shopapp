@@ -1,6 +1,6 @@
 <!--
 Snapshot of the living spec. Source of truth: https://claude.ai/artifact/DPjmRyRE4V32geGviEx4hQ
-Exported 2026-12-25 (v0.16; plus the rename in v0.12.2, which this file had already; the author mention is left out). Refresh this file whenever the spec changes; see docs/README.md.
+Exported 2026-12-29 (v0.16.1; plus the rename in v0.12.2, which this file had already; the author mention is left out). Refresh this file whenever the spec changes; see docs/README.md.
 -->
 
 # ShopApp – Spec
@@ -159,7 +159,7 @@ Decided on 2026-10-30. The code lives in [docdru/shopapp](https://github.com/doc
 | Sync | Realtime subscriptions (Server-Sent Events); service worker caches the app shell; the data and changes waiting to be sent are stored in IndexedDB for use offline | Two people shopping see ticks instantly; the list opens and can be changed without signal |
 | Accounts | One login per family member, grouped into a household; no public sign-up | Log shows who did what; admin creates accounts |
 | Hosting | One Docker container on 127.0.0.1:8090 behind the existing nginx (Let's Encrypt, port 443); admin dashboard only via SSH tunnel, nginx lets through only the API paths the app uses; non-root container, strict CSP and security headers | Fits the existing public server |
-| Releases | GitHub Actions builds amd64/arm64 images to ghcr.io; server runs `docker compose pull && up -d` | Migrations run on start |
+| Releases | GitHub Actions builds amd64/arm64 images to ghcr.io; releases (`vX.Y.Z`) are signed with cosign, and only signed releases are installed on the server | Migrations run on start |
 | Packaging (optional) | Trusted Web Activity via Bubblewrap | Only if a Play Store / APK install is wanted |
 | Barcode (phase 3) | Browser BarcodeDetector API, ZXing fallback | No native app needed |
 | Product photos | PocketBase file field on products, protected (served only with a short-lived file token of a household member); the phone shrinks photos to 1024 px JPEG (drops location metadata); thumbnails 96 px and 480 px; JPEG / PNG / WebP only, no SVG | Fast on mobile data; a leaked link shows nothing; backups stay small |
@@ -184,6 +184,7 @@ Spec and [clickable prototype](https://claude.ai/artifact/9QkWqMkrRvH2H3bqnyfAUK
 
 | Date | Version | Change |
 | --- | --- | --- |
+| 2026-12-29 | v0.16.1 | Releases are signed, so the server's updater can check that an image comes from this repository's release workflow. Tech stack row Releases updated. No change to screens or the data model. Prototype unchanged. |
 | 2026-12-25 | v0.16 | App: a home AI can read and change the list and the stock through MCP, with a token and an account of its own. Off by default. New Home AI section under Screens & flows, new Tech stack row. No change to screens or the data model. Prototype unchanged. |
 | 2026-12-25 | v0.15 | App: change the list and the stock without a connection. Changes show at once, wait on the phone and are sent later; rules for changes made by several people; waiting changes are counted in the line above the page; logging out with waiting changes asks first. Data model: Event has the time it happened, ListEntry remembers its last change ids (so nothing is counted twice). Prototype unchanged. |
 | 2026-12-25 | v0.14 | App: offline viewing. The list opens from a copy on the phone, with a line saying how old it is; time limits on requests; catches up after a dropout; a session that ran out keeps the stored list and asks to sign in again. New Offline section under Screens & flows. Prototype unchanged (it has no server). |
