@@ -1,6 +1,6 @@
 <!--
 Snapshot of the living spec. Source of truth: https://claude.ai/artifact/DPjmRyRE4V32geGviEx4hQ
-Exported 2026-12-29 (v0.16.1; plus the rename in v0.12.2, which this file had already; the author mention is left out). Refresh this file whenever the spec changes; see docs/README.md.
+Exported 2026-12-29 (v0.16.2; plus the rename in v0.12.2, which this file had already; the author mention is left out). Refresh this file whenever the spec changes; see docs/README.md.
 -->
 
 # ShopApp – Spec
@@ -105,7 +105,7 @@ Four tabs on a phone-first layout: **List**, **Stock**, **Items**, **Log**. The 
 
 - The phone keeps a copy of the list, stock, items, products, prices and stores. The app opens with that copy at once and brings it up to date when the server answers, so it also opens without a connection. The Log and product photos aren't stored and need a connection.
 - While what's shown may be out of date, one line above the page says so: “Offline · last updated 14:05”, “Connecting…” when the server is slow to answer. With everything in sync there is no line.
-- Requests have a time limit, so weak signal can't hang the app. It tries again by itself, and at once when the phone is back online or the app comes to the foreground. After a dropout it loads everything again, so changes made by others meanwhile aren't missed.
+- Requests have a time limit, so weak signal can't hang the app. It tries again by itself, and at once when the phone is back online or the app comes to the foreground. If that first attempt fails, the next ones follow within seconds. After a dropout it loads everything again, so changes made by others meanwhile aren't missed.
 - A session that ran out (no connection for days) keeps showing the stored list with “Signed out · Sign in again”. The sign-in, and so the second factor, is only needed once there is a connection. A session the server refuses (password changed, sign-ins invalidated) goes to the login page as before.
 - Logging out, a refused session or someone else signing in removes the copy from the phone.
 - The list and the stock can be changed without a connection: add, Bought, Undo, Not needed, quantity, unit, note, Which one?, Buy at, Clear cart and ok / low / out. A change shows at once, is kept on the phone, and is sent in order as soon as there is a connection and the app is open. The line above the page counts what is waiting (“3 changes waiting”). Items, products, stores and categories can only be edited with a connection.
@@ -184,6 +184,7 @@ Spec and [clickable prototype](https://claude.ai/artifact/9QkWqMkrRvH2H3bqnyfAUK
 
 | Date | Version | Change |
 | --- | --- | --- |
+| 2026-12-29 | v0.16.2 | App: back online or in the foreground, the waits between attempts start over, so a failed first attempt is followed by the next within seconds. Offline section updated. No change to screens or the data model. Prototype unchanged. |
 | 2026-12-29 | v0.16.1 | Releases are signed, so the server's updater can check that an image comes from this repository's release workflow. Tech stack row Releases updated. No change to screens or the data model. Prototype unchanged. |
 | 2026-12-25 | v0.16 | App: a home AI can read and change the list and the stock through MCP, with a token and an account of its own. Off by default. New Home AI section under Screens & flows, new Tech stack row. No change to screens or the data model. Prototype unchanged. |
 | 2026-12-25 | v0.15 | App: change the list and the stock without a connection. Changes show at once, wait on the phone and are sent later; rules for changes made by several people; waiting changes are counted in the line above the page; logging out with waiting changes asks first. Data model: Event has the time it happened, ListEntry remembers its last change ids (so nothing is counted twice). Prototype unchanged. |

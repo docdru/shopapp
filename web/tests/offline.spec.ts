@@ -134,6 +134,31 @@ test('logging out removes the stored list from the phone', async ({ browser }) =
   await expect(addField(anna)).toHaveCount(0);
 });
 
+test('back online, but the first requests still fail: tries again within seconds', async ({ browser }) => {
+  const anna = await login(browser, ANNA);
+  const ben = await login(browser, BEN);
+  await expect(line(ben)).toHaveCount(0);
+
+  // Without a connection long enough for the waits between attempts to grow.
+  await ben.context().setOffline(true);
+  await addViaEnter(ben, 'Shaky signal salt');
+  await expect(line(ben)).toContainText('1 change waiting');
+  await ben.waitForTimeout(6_000);
+
+  // The phone says "online" a moment before requests get through.
+  let failing = true;
+  await ben.context().route('**/api/**', (route) => (failing ? route.abort('internetdisconnected') : route.continue()));
+  const failed = ben.waitForEvent('requestfailed');
+  await ben.context().setOffline(false);
+  await failed;
+  await ben.waitForTimeout(300);
+  failing = false;
+  await expect(line(ben)).toHaveCount(0);
+  await visible(entry(anna, 'Shaky signal salt'));
+  await notNeeded(ben, 'Shaky signal salt');
+  await expect(entry(anna, 'Shaky signal salt')).toHaveCount(0);
+});
+
 // ---- changing the list without a connection --------------------------------
 
 test('two phones change the list offline and both sets of changes arrive', async ({ browser }) => {

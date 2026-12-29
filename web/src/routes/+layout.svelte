@@ -21,7 +21,7 @@
     const wake = () => {
       if (document.visibilityState !== 'visible') return;
       auth.refresh();
-      data.sync();
+      data.wake();
     };
     const onOffline = () => (connection.up = false);
     document.addEventListener('visibilitychange', wake);
