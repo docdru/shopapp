@@ -96,8 +96,11 @@ confirm you see `data.db`.
 - **Unlocked automatically** (key file, systemd unit or similar): make the
   container wait for it. Docker's restart policy doesn't retry a failed start.
   The simplest approach: set `restart: "no"` in `compose.yml`, and add
-  `docker compose -f /opt/shopapp/compose.yml up -d` as the last step of
-  whatever unlocks the drive (e.g. `ExecStartPost=` in its systemd unit).
+  `docker compose --project-directory /opt/shopapp up -d` as the last step of
+  whatever unlocks the drive (e.g. `ExecStartPost=` in its systemd unit). Don't
+  name the file with `-f`: Compose would then skip `compose.override.yml`, where
+  tap-deploy (see [Updates](#updates)) pins the installed version, and start
+  another image.
 
 ### What `PB_ENCRYPTION_KEY` adds
 
@@ -353,21 +356,95 @@ and point the integration at the proxy.
 
 ## Updates
 
-Every merge to `main` publishes `ghcr.io/docdru/shopapp:latest`; tags
-`vX.Y.Z` publish matching versions and leave `latest` alone. When merges land
-close together, only the build of the newest one becomes `latest`. If that
-build fails, `latest` stays on the previous image until a build of the newest
-commit passes (re-run it, or merge a fix).
+Two kinds of images are published to `ghcr.io/docdru/shopapp`:
+
+| Tag | What | Signed |
+| --- | --- | --- |
+| `vX.Y.Z` | A release, built by `.github/workflows/release.yml`. Never changes. | Yes |
+| `latest`, `sha-…` | Every merge to `main`, built by `ci.yml`. `latest` is the newest commit on `main`. | No |
+
+When merges land close together, only the build of the newest one becomes
+`latest`. If that build fails, `latest` stays on the previous image until a
+build of the newest commit passes (re-run it, or merge a fix).
+
+**With [tap-deploy](https://github.com/docdru/tap-deploy):** it installs only
+releases, and only if the signature names this repository's `release.yml` at
+exactly that version tag. The entry in its `helper.toml`:
+
+```toml
+[apps.shopapp]
+title = "ShopApp"
+dir = "/opt/shopapp"
+services = ["app"]
+
+[apps.shopapp.update]
+workflow = "docdru/shopapp/.github/workflows/release.yml"
+images = { app = "ghcr.io/docdru/shopapp" }
+image_tag = "v{version}"
+backup = ["pb_data/data.db", "pb_data/auxiliary.db"]
+starting_version = "0.16.0"
+```
+
+- `image_tag`: the image tag has the same `v` as the git tag.
+- `backup`: single files, relative to `dir`, with no `..` and no symlinked folder
+  on the way. So the data folder must be below the folder with `compose.yml`.
+  With `PB_DATA_DIR` somewhere else, as in `.env.example`, these paths don't
+  work. The copies go to tap-deploy's `state_dir`: keep that on the encrypted
+  drive too.
+- `starting_version`: needed while the server runs `latest`, which has no
+  version in it. Put in the version it corresponds to.
+- After the first update, `compose.override.yml` decides which image runs, and
+  `APP_TAG` no longer has an effect.
+
+**By hand** (without tap-deploy): set the version in `.env`, e.g. `APP_TAG=v0.16.1`, then:
 
 ```sh
 docker compose pull && docker compose up -d
 ```
 
-Pending schema migrations run automatically when the container starts. To pin
-a version, set `APP_TAG=v0.16.0` in `.env`.
+To check the signature first (with [cosign](https://github.com/sigstore/cosign)):
+
+```sh
+v=v0.16.1
+cosign verify "ghcr.io/docdru/shopapp:$v" \
+  --certificate-identity "https://github.com/docdru/shopapp/.github/workflows/release.yml@refs/tags/$v" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-repository docdru/shopapp \
+  --certificate-github-workflow-trigger push
+```
+
+`v0.16.0` is older than the signing and has no signature.
+
+Pending schema migrations run automatically when the container starts.
+
+**Only the image is replaced.** If a release needs a new `compose.yml`, a new
+`.env` value or a new nginx line, its notes say so at the top.
+
+### Going back to the version before
+
+Everything entered since the update is lost, and passwords changed since then
+are the old ones again.
+
+- **tap-deploy** ("Go back") puts back the image and the files listed in `backup`.
+- **By hand:** migrations may have changed the database, so put back the image
+  **and** `data.db` and `auxiliary.db` from before the update, with the container
+  stopped. Delete leftover `-wal` and `-shm` files next to them: they belong to
+  the newer databases.
+
+Photos (`storage/`) are not part of those databases:
+
+- Added since the update: the file stays on the drive, nothing shows it.
+- Replaced or removed since the update, also by deleting the product: PocketBase
+  deleted the old file, but the restored database still names it. The product
+  shows a broken picture until someone adds the photo again.
+
+tap-deploy can't copy folders, so it can't back up `storage/`. If such a photo
+matters, take it from your own [backup](#backups).
+
+### nginx
 
 **The nginx site is not part of the image.** When `nginx/shopapp.conf.example`
-changes in the repository (the release notes or the PR say so), copy the
+changes in the repository (the release notes say so), copy the
 changed parts into `/etc/nginx/sites-available/shopapp.conf` and reload nginx:
 `sudo nginx -t && sudo systemctl reload nginx`. A quick check from any computer
 that the admin login is closed (all three must print `404`):
@@ -414,7 +491,7 @@ CLI command you run inside the container (e.g. `superuser upsert`) then needs
 | Container | Runs as non-root (uid 10001), `no-new-privileges`, all capabilities dropped, memory and PID limits. PocketBase download verified by SHA-256. |
 | Data at rest | Database and uploads on the gocryptfs drive; container won't start while it's locked. Optional `PB_ENCRYPTION_KEY` for settings secrets (SMTP, S3) in backups. |
 | Photos | Product photos are protected files: served only with a short-lived file token of a signed-in household member, so a leaked link shows nothing. JPEG / PNG / WebP only (no SVG, which can carry scripts), max 3 MB; the app shrinks them to 1024 px first, which also drops the camera's location metadata. |
-| Supply chain | Dependabot weekly updates; gitleaks secret scan on every PR. |
+| Supply chain | Dependabot weekly updates; gitleaks secret scan on every PR. Releases are signed with cosign (keyless) by `release.yml`, which uses pinned actions and no shared build cache, and only accepts a commit on `main` that passed CI. |
 
 **Trusted proxy, read before changing the setup:** PocketBase is configured
 (in a migration) to take the client IP from the `X-Real-IP` header, for rate
