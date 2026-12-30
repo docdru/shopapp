@@ -33,6 +33,11 @@ async function readyForOffline(page: Page, text: string) {
   await expect.poll(() => stored(page)).toContain(text);
 }
 
+/** Wait until loading the lists has failed (one failed request fails the whole load). */
+function failedLoad(page: Page) {
+  return page.waitForEvent('requestfailed', (r) => r.method() === 'GET' && r.url().includes('/api/collections/list_entries/records'));
+}
+
 /** Make the stored session look like it ran out an hour ago. */
 async function expireSession(page: Page) {
   await page.evaluate(() => {
@@ -132,6 +137,32 @@ test('logging out removes the stored list from the phone', async ({ browser }) =
   await anna.waitForTimeout(800); // longer than the delay before a change is stored
   expect(await stored(anna)).toBe('[]');
   await expect(addField(anna)).toHaveCount(0);
+});
+
+test('back online, but the first requests still fail: tries again within seconds', async ({ browser }) => {
+  const anna = await login(browser, ANNA);
+  const ben = await login(browser, BEN);
+  await expect(line(ben)).toHaveCount(0);
+
+  // Without a connection until the waits between attempts have grown.
+  await ben.context().setOffline(true);
+  const firstLoad = failedLoad(ben);
+  await addViaEnter(ben, 'Shaky signal salt');
+  await expect(line(ben)).toContainText('1 change waiting');
+  await firstLoad;
+  await failedLoad(ben);
+
+  // The phone says "online" a moment before requests get through.
+  let failing = true;
+  await ben.context().route('**/api/**', (route) => (failing ? route.abort('internetdisconnected') : route.continue()));
+  const failed = failedLoad(ben);
+  await ben.context().setOffline(false);
+  await failed;
+  failing = false;
+  await expect(line(ben)).toHaveCount(0);
+  await visible(entry(anna, 'Shaky signal salt'));
+  await notNeeded(ben, 'Shaky signal salt');
+  await expect(entry(anna, 'Shaky signal salt')).toHaveCount(0);
 });
 
 // ---- changing the list without a connection --------------------------------

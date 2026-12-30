@@ -155,7 +155,7 @@ function idTaken(err: unknown): boolean {
 }
 
 /** Waits between attempts to reach the server again; the last one repeats. */
-const RETRY_MS = [3_000, 5_000, 10_000, 20_000, 30_000];
+const RETRY_MS = [1_000, 3_000, 5_000, 10_000, 20_000, 30_000];
 /** Loading for longer than this counts as slow: say how old the list is. */
 const SLOW_MS = 2_000;
 
@@ -336,6 +336,15 @@ class Household {
       clearTimeout(slow);
       this.slow = false;
     }
+  }
+
+  /**
+   * Back online or in the foreground: load now. "Online" can come a moment
+   * before requests get through, so the waits between attempts start over.
+   */
+  wake(): Promise<void> {
+    this.#retries = 0;
+    return this.sync();
   }
 
   /** Try to reach the server again in a while. Only while the app is visible. */
