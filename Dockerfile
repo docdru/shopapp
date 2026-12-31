@@ -1,21 +1,26 @@
-# syntax=docker/dockerfile:1
-
 # ---- 1. Build the SvelteKit PWA ------------------------------------------
 # Runs on the build machine's own platform: the output is plain HTML/JS/CSS,
 # the same for every target. Building it under QEMU for arm64 crashes Vite 8's
 # native bundler (rolldown) with "Illegal instruction" and is slow anyway.
-FROM --platform=$BUILDPLATFORM node:26-alpine AS web
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS web
 WORKDIR /web
-COPY web/package.json web/pnpm-lock.yaml* ./
+COPY web/package.json web/pnpm-lock.yaml ./
 # Node 25+ no longer ships corepack: install the pnpm version that
-# package.json pins in "packageManager" with npm instead.
-RUN npm install -g "$(node -p "require('./package.json').packageManager.split('+')[0]")"
-RUN if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; else pnpm install; fi
+# package.json pins in "packageManager" with npm instead, after checking the
+# download against the SHA-512 given there.
+RUN set -eu; \
+    pm=$(node -p "require('./package.json').packageManager"); \
+    case "$pm" in pnpm@*+sha512.*) ;; *) echo "packageManager needs +sha512.<hash>" >&2; exit 1 ;; esac; \
+    file=$(npm pack --silent --pack-destination /tmp "${pm%%+*}"); \
+    echo "${pm##*+sha512.}  /tmp/$file" | sha512sum -c -; \
+    npm install -g "/tmp/$file"; \
+    rm "/tmp/$file"
+RUN pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm build
 
 # ---- 2. PocketBase runtime (also used by compose.dev.yml) ----------------
-FROM alpine:3.25 AS pocketbase
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS pocketbase
 # When bumping PB_VERSION, update both checksums from the release's
 # checksums.txt (and PB_VERSION in .github/workflows/ci.yml).
 ARG PB_VERSION=0.40.6

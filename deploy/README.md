@@ -149,10 +149,10 @@ Everything is set in `.env` and applied at every start, no dashboard needed:
 | `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | The client you register at the provider (below). |
 | `OIDC_NAME` | Button label: "Sign in with *Authelia*". Default "SSO". |
 | `OIDC_AUTH_URL`, `OIDC_TOKEN_URL`, `OIDC_USERINFO_URL` | Only if discovery doesn't work: explicit endpoints, each overrides the discovered one. |
-| `PASSWORD_LOGIN` | `on` (default) or `off`. |
+| `PASSWORD_LOGIN` | `off` or `on`. `.env.example` has `off` for new installations. If the line is missing it is `on`, so an existing `.env` keeps working as it did. |
 
-Three modes: nothing set = password only (as before); provider set = both;
-provider set and `PASSWORD_LOGIN=off` = single sign-on only. With it off, the
+Three modes: no provider = password only; provider and `PASSWORD_LOGIN=on` =
+both; provider and `PASSWORD_LOGIN=off` = single sign-on only. With it off, the
 server refuses password sign-in for family accounts (not just the page), and
 the account sheet hides "Change password". **Lock-out guard:**
 `PASSWORD_LOGIN=off` only takes effect while the provider is fully configured
@@ -222,6 +222,9 @@ OIDC_CLIENT_SECRET=<the Random Password>
 OIDC_NAME=Authelia
 PASSWORD_LOGIN=on
 ```
+
+(`on` while a family that uses passwords moves over, see step 3. A new
+installation can start with `off`.)
 
 Then `docker compose up -d` and check the log:
 
@@ -481,7 +484,7 @@ CLI command you run inside the container (e.g. `superuser upsert`) then needs
 | Layer | What protects it |
 | --- | --- |
 | Network | Container publishes only on `127.0.0.1:8090`; nginx is the single way in, over HTTPS (HSTS). |
-| Admin | nginx passes only the API paths the app uses (allow-list), so the dashboard, the superuser login and the settings, backups and logs APIs aren't reachable from outside under any spelling; admin only via SSH tunnel. Long random superuser password (at least 12 characters); email MFA recommended. |
+| Admin | nginx passes only the API paths the app uses (allow-list, for sign-in too), so the dashboard, the superuser login and the settings, backups and logs APIs aren't reachable from outside under any spelling; admin only via SSH tunnel. Long random superuser password (at least 12 characters); email MFA recommended. |
 | Accounts | No public sign-up, also not through single sign-on (`users.createRule` stays null). One login per family member. Passwords need at least 10 characters (checked by the server). Login is rate-limited per client IP; there is no lock-out after failed attempts, so the passwords themselves have to be hard to guess, or password sign-in switched off once everyone uses single sign-on (`PASSWORD_LOGIN=off`, refused by the server, not just hidden). |
 | Single sign-on | Optional OIDC provider (e.g. Authelia, which enforces 2FA), authorization code flow with PKCE (S256), code exchanged by the server with the client secret; the app checks the `state` it stored before leaving. Links only to an existing account, by an email the provider marks verified, so the provider's email addresses must be trustworthy. Lock-out guard keeps password sign-in on unless the provider is fully configured. Logging out of ShopApp doesn't log out of the provider. |
 | Home AI | Off unless `MCP_TOKEN` (at least 32 characters) and `MCP_USER` are set. The token opens only `/api/mcp`: the list, stock, and reading items, products and prices of that account's household. No deleting of items, no settings, no accounts, no photos. Wrong tokens get `401`, requests from web pages `403`; requests count towards the per-IP rate limit. Whoever has the token can change the list, so keep it like a password. The AI reads names and notes the family typed, and its provider may see them if the AI doesn't run locally. |
@@ -491,7 +494,7 @@ CLI command you run inside the container (e.g. `superuser upsert`) then needs
 | Container | Runs as non-root (uid 10001), `no-new-privileges`, all capabilities dropped, memory and PID limits. PocketBase download verified by SHA-256. |
 | Data at rest | Database and uploads on the gocryptfs drive; container won't start while it's locked. Optional `PB_ENCRYPTION_KEY` for settings secrets (SMTP, S3) in backups. |
 | Photos | Product photos are protected files: served only with a short-lived file token of a signed-in household member, so a leaked link shows nothing. JPEG / PNG / WebP only (no SVG, which can carry scripts), max 3 MB; the app shrinks them to 1024 px first, which also drops the camera's location metadata. |
-| Supply chain | Dependabot weekly updates; gitleaks secret scan on every PR. Releases are signed with cosign (keyless) by `release.yml`, which uses pinned actions and no shared build cache, and only accepts a commit on `main` that passed CI. |
+| Supply chain | Dependabot weekly updates; gitleaks secret scan on every PR. Workflow actions are pinned by commit, base images by digest, and pnpm by its SHA-512. Releases are signed with cosign (keyless) by `release.yml`, which uses pinned actions and no shared build cache, and only accepts a commit on `main` that passed CI. |
 
 **Trusted proxy, read before changing the setup:** PocketBase is configured
 (in a migration) to take the client IP from the `X-Real-IP` header, for rate
