@@ -1,6 +1,6 @@
 <!--
 Snapshot of the living spec. Source of truth: https://claude.ai/artifact/DPjmRyRE4V32geGviEx4hQ
-Exported 2026-12-29 (v0.16.2; plus the rename in v0.12.2, which this file had already; the author mention is left out). Refresh this file whenever the spec changes; see docs/README.md.
+Exported 2026-12-31 (v0.16.3; plus the rename in v0.12.2, which this file had already; the author mention is left out). Refresh this file whenever the spec changes; see docs/README.md.
 -->
 
 # ShopApp – Spec
@@ -97,7 +97,7 @@ Four tabs on a phone-first layout: **List**, **Stock**, **Items**, **Log**. The 
 - The login page shows what is switched on: a “Sign in with <provider name>” button, the email + password form, or both. The button leaves the app for the provider's page and comes back signed in (a full-page redirect, no popup, so it works in the installed app on Android).
 - No account is created by single sign-on. The admin still creates every account. The first single sign-on links to the existing account with the same email address (only an email the provider marks as verified counts); from then on the link is used, even if the email changes at the provider. Without a matching account, the login page says so and nothing is created.
 - Moving a family over: switch on both, let everyone sign in once through the provider, then switch password sign-in off. With it off, the server refuses password sign-in (not just the page), and the account sheet hides “Change password”. Switching it back on is a configuration change and a restart; passwords are kept.
-- Lock-out guard: password sign-in can only be switched off while a provider is configured. Otherwise the server keeps it on and says so in its log.
+- Lock-out guard: password sign-in can only be switched off while a provider is configured. Otherwise the server keeps it on and says so in its log. The template for new installations has it switched off, so it goes off as soon as a provider is configured; without the setting it stays on, so existing installations don't change.
 - Sessions are as today: a device stays signed in until it logs out or its session is revoked, so the second factor is asked at sign-in, not at every use. Logging out of ShopApp doesn't log out of the provider.
 - The admin (PocketBase superuser) is not part of this: still password only, still reachable only through the SSH tunnel.
 
@@ -158,12 +158,12 @@ Decided on 2026-10-30. The code lives in [docdru/shopapp](https://github.com/doc
 | Frontend | SvelteKit 3 + Svelte 5 + TypeScript, built as a static PWA that PocketBase serves | One process, one port; installs from Chrome on Android |
 | Sync | Realtime subscriptions (Server-Sent Events); service worker caches the app shell; the data and changes waiting to be sent are stored in IndexedDB for use offline | Two people shopping see ticks instantly; the list opens and can be changed without signal |
 | Accounts | One login per family member, grouped into a household; no public sign-up | Log shows who did what; admin creates accounts |
-| Hosting | One Docker container on 127.0.0.1:8090 behind the existing nginx (Let's Encrypt, port 443); admin dashboard only via SSH tunnel, nginx lets through only the API paths the app uses; non-root container, strict CSP and security headers | Fits the existing public server |
+| Hosting | One Docker container on 127.0.0.1:8090 behind the existing nginx (Let's Encrypt, port 443); admin dashboard only via SSH tunnel, nginx lets through only the API paths the app uses (records, and the sign-in endpoints it calls); non-root container, strict CSP and security headers | Fits the existing public server |
 | Releases | GitHub Actions builds amd64/arm64 images to ghcr.io; releases (`vX.Y.Z`) are signed with cosign, and only signed releases are installed on the server | Migrations run on start |
 | Packaging (optional) | Trusted Web Activity via Bubblewrap | Only if a Play Store / APK install is wanted |
 | Barcode (phase 3) | Browser BarcodeDetector API, ZXing fallback | No native app needed |
 | Product photos | PocketBase file field on products, protected (served only with a short-lived file token of a household member); the phone shrinks photos to 1024 px JPEG (drops location metadata); thumbnails 96 px and 480 px; JPEG / PNG / WebP only, no SVG | Fast on mobile data; a leaked link shows nothing; backups stay small |
-| Sign-in & 2FA | PocketBase's built-in generic OIDC provider (authorization code flow with PKCE) next to password sign-in; provider and password on/off set by environment variables in deploy/.env (OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_NAME, PASSWORD_LOGIN) and applied at every start by a server hook; nothing set = password only. Redirect address to register at the provider: https://<app>/login/callback | 2FA without building it into the app; any standard provider works; forks without a provider keep working unchanged |
+| Sign-in & 2FA | PocketBase's built-in generic OIDC provider (authorization code flow with PKCE) next to password sign-in; provider and password on/off set by environment variables in deploy/.env (OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_NAME, PASSWORD_LOGIN) and applied at every start by a server hook; no provider = password only. Redirect address to register at the provider: https://<app>/login/callback | 2FA without building it into the app; any standard provider works; forks without a provider keep working unchanged |
 | Home AI | MCP server inside PocketBase (JS hook, `/api/mcp`, Streamable HTTP without sessions; protocol 2026-07-28 and the earlier versions with a handshake); on with MCP_TOKEN and MCP_USER in deploy/.env, access by Bearer token over HTTPS | No extra container or port; works with any MCP client, also from another server; revoked by changing the token |
 
 ## Open questions
@@ -184,6 +184,7 @@ Spec and [clickable prototype](https://claude.ai/artifact/9QkWqMkrRvH2H3bqnyfAUK
 
 | Date | Version | Change |
 | --- | --- | --- |
+| 2026-12-31 | v0.16.3 | App: tighter defaults. nginx lets through only the sign-in endpoints the app calls; the template for new installations has password sign-in off once a provider is configured; build inputs are pinned. Data model: the unused avatar field on User is gone. Sign-in section and Hosting row updated. No change to screens. Prototype unchanged. |
 | 2026-12-29 | v0.16.2 | App: back online or in the foreground, the waits between attempts start over, so a failed first attempt is followed by the next within seconds. Offline section updated. No change to screens or the data model. Prototype unchanged. |
 | 2026-12-29 | v0.16.1 | Releases are signed, so the server's updater can check that an image comes from this repository's release workflow. Tech stack row Releases updated. No change to screens or the data model. Prototype unchanged. |
 | 2026-12-25 | v0.16 | App: a home AI can read and change the list and the stock through MCP, with a token and an account of its own. Off by default. New Home AI section under Screens & flows, new Tech stack row. No change to screens or the data model. Prototype unchanged. |

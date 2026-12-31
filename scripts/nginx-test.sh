@@ -92,6 +92,30 @@ expect_status /api/collections/users/auth-methods GET 200
 # Single sign-on code exchange: 403 = reached PocketBase, which has no provider in this test.
 expect_status /api/collections/users/auth-with-oauth2 POST 403
 expect_status /api/files/token POST 401
+# 400 = reached PocketBase, which misses the fields; 401 = it wants a session.
+expect_status /api/collections/users/auth-with-password POST 400
+expect_status /api/collections/users/auth-refresh POST 401
+# A single record passes too (404 comes from PocketBase, as JSON; nginx's own 404 is HTML).
+if curl -ks "$URL/api/collections/users/records/doesnotexist000" | grep -q '"status":404'; then
+  echo "ok   single record reaches PocketBase"
+else
+  echo "FAIL single record does not reach PocketBase"; fail=1
+fi
+# Everything else under a collection stays closed, whatever PocketBase would
+# answer: blocked = nginx's own 404 page, not PocketBase's JSON.
+expect_blocked() { # path method
+  local body
+  expect_status "$1" "$2" 404
+  body=$(curl -ks --path-as-is -X "$2" "$URL$1")
+  if ! grep -q '<center>nginx' <<<"$body"; then echo "FAIL $2 $1 reached PocketBase"; fail=1; fi
+}
+for p in request-otp auth-with-otp request-password-reset confirm-password-reset \
+         request-verification confirm-verification request-email-change confirm-email-change \
+         impersonate/doesnotexist000 not-a-real-endpoint auth-refresh/ auth-methods/x; do
+  expect_blocked "/api/collections/users/$p" POST
+done
+expect_blocked /api/collections/users/truncate DELETE
+expect_blocked /api/collections/stores/truncate DELETE
 # Home AI: only this exact path, and only with the token (scripts/e2e-setup.sh).
 expect_status /api/mcp POST 401
 expect_status /api/mcp/ POST 404

@@ -40,13 +40,13 @@ this app is publicly reachable -- be strict. Check especially:
   user's); no empty ("") or null rules that open a collection to everyone or lock
   out users by accident; no public sign-up on `users`; `events.user` = caller.
 - XSS (the main browser risk, it could steal the localStorage auth token): no
-  `{@html}` with user data; the CSP in web/svelte.config.js stays strict (no new
+  `{@html}` with user data; the CSP in web/vite.config.ts stays strict (no new
   script origins, no 'unsafe-eval'/'unsafe-inline' for scripts).
 - No switch to cookie auth without CSRF protection; writes go through
   web/src/lib/data.svelte.ts, not from components.
 - Service worker must never cache /api responses.
 - Deployment: container binds to 127.0.0.1 only (PocketBase trusts X-Real-IP);
-  non-root user; nginx template stays an allow-list (only the app's collections,
+  non-root user; nginx template stays an allow-list (only the app's collections, the sign-in endpoints it uses,
   /api/files/, /api/realtime, /api/health; a new collection is added to it; no
   return to blocking admin paths by name) and keeps blocking /_/ and its security
   headers; PocketBase download keeps its SHA256 check; no secrets committed
